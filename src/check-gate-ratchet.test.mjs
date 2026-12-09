@@ -925,6 +925,56 @@ jobs:
     expect(code).toBe(0)
   })
 
+  it('FIXTURE retired-test-declared passes; undeclared live test still fails', () => {
+    expect(FIXTURE_IDS).toContain('retired-test-declared')
+    expect(FIXTURE_IDS).toContain('retired-test-undeclared')
+    const base = {
+      'e2e/kit-old.spec.ts': `test('a', async () => {})\n`,
+      'e2e/live.spec.ts': `test('b', async () => {})\n`,
+      'kit/archive/index.html': '<html>old</html>\n',
+    }
+    const declaration = JSON.stringify({
+      retired: [
+        {
+          reason: 'Spec switch §3 SW2: old kit kept only as frozen archive',
+          frozenArchive: 'kit/archive',
+          tests: ['e2e/kit-old.spec.ts'],
+        },
+      ],
+    })
+    const declared = cliRatchet(
+      {
+        'e2e/kit-old.spec.ts': null,
+        'quality/retired-tests.json': declaration,
+      },
+      base,
+    )
+    expect(declared.result.violations).toEqual([])
+    expect(declared.code).toBe(0)
+
+    const undeclared = cliRatchet(
+      {
+        'e2e/kit-old.spec.ts': null,
+        'e2e/live.spec.ts': null,
+        'quality/retired-tests.json': declaration,
+      },
+      base,
+    )
+    expect(undeclared.code).toBe(1)
+    expect(
+      undeclared.result.violations.map((v) => `${v.ruleId} ${v.message}`),
+    ).toEqual([
+      'test-file-deleted test file deleted without companion source: e2e/live.spec.ts',
+    ])
+
+    const waived = cliRatchet(
+      { 'e2e/live.spec.ts': null },
+      base,
+      { prBody: 'Owner-approved scope change: drop it' },
+    )
+    expect(waived.code).toBe(1)
+  })
+
   it('FIXTURE e2e deleted with nested src basename companion passes', () => {
     const { code, result } = cliRatchet(
       {

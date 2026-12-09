@@ -81,6 +81,8 @@ export const FIXTURE_IDS = Object.freeze([
   'allow-only-true',
   'deleted-test-file-alone',
   'deleted-test-file-with-companion',
+  'retired-test-declared',
+  'retired-test-undeclared',
   'done-when-rewrite',
   'deferral-item',
   'checkbox-done-note',

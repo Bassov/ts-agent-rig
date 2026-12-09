@@ -192,6 +192,105 @@ export function companionDeletedFor(testPath, baseFiles, headFiles) {
   return false
 }
 
+/** Committed declaration of tests retired with their code kept only as a frozen archive. */
+export const RETIRED_TESTS_PATH = 'quality/retired-tests.json'
+export const RETIRED_REASON_MIN = 20
+
+export const RETIRED_MSGS = Object.freeze({
+  parsePrefix: `failed to parse ${RETIRED_TESTS_PATH}: `,
+  notNew: ' (retired-tests entry exists on base; declare a removal in the PR that makes it)',
+  noArchive: ' (retired-tests frozenArchive missing on base: ',
+  archiveChanged: ' (retired-tests frozenArchive changed in this diff: ',
+  badGroup: ' (retired-tests group needs reason ≥ 20 chars and a frozenArchive outside the test tree)',
+  close: ')',
+})
+
+/**
+ * @param {unknown} raw
+ * @returns {{ groups: { reason: string, frozenArchive: string, tests: string[] }[], error: string | null }}
+ */
+export function parseRetiredTests(raw) {
+  if (raw === undefined) return { groups: [], error: null }
+  let doc
+  try {
+    doc = JSON.parse(coerceText(raw))
+  } catch (e) {
+    return {
+      groups: [],
+      error: e instanceof Error ? e.message : String(e),
+    }
+  }
+  const list = doc && Array.isArray(doc.retired) ? doc.retired : null
+  if (!list) return { groups: [], error: 'expected { "retired": [...] }' }
+  const groups = list.map((g) => ({
+    reason: coerceText(g?.reason).trim(),
+    frozenArchive: coerceText(g?.frozenArchive)
+      .trim()
+      .replaceAll(PATHS.winSep, PATHS.posixSep)
+      .replace(/\/+$/, ''),
+    tests: Array.isArray(g?.tests)
+      ? g.tests.map((t) => coerceText(t).replaceAll(PATHS.winSep, PATHS.posixSep))
+      : [],
+  }))
+  return { groups, error: null }
+}
+
+/**
+ * Paths at or under `prefix` (exact file or directory).
+ * @param {Record<string, string | undefined>} files
+ * @param {string} prefix
+ * @returns {string[]}
+ */
+export function pathsUnder(files, prefix) {
+  return Object.keys(files)
+    .map((k) => k.replaceAll(PATHS.winSep, PATHS.posixSep))
+    .filter((k) => files[k] !== undefined)
+    .filter((k) => k === prefix || k.startsWith(`${prefix}/`))
+}
+
+/**
+ * Why a deleted test is NOT covered by a retired-tests declaration, or null when it is.
+ * Covered = listed in a head group that is new versus base, has a reason, and names a
+ * frozen archive that exists on base and is byte-identical (same file set) on head.
+ * @param {string} testPath
+ * @param {Record<string, string | undefined>} baseFiles
+ * @param {Record<string, string | undefined>} headFiles
+ * @returns {string | null}
+ */
+export function retiredTestRejection(testPath, baseFiles, headFiles) {
+  const head = parseRetiredTests(headFiles[RETIRED_TESTS_PATH])
+  if (head.error) return `${RETIRED_MSGS.parsePrefix}${head.error}`
+  const group = head.groups.find((g) => g.tests.includes(testPath))
+  if (!group) return ''
+  const base = parseRetiredTests(baseFiles[RETIRED_TESTS_PATH])
+  if (base.groups.some((g) => g.tests.includes(testPath))) {
+    return RETIRED_MSGS.notNew
+  }
+  const archive = group.frozenArchive
+  if (
+    group.reason.length < RETIRED_REASON_MIN ||
+    archive === '' ||
+    archive === '.' ||
+    isTrackedTestPath(archive) ||
+    `${archive}/`.startsWith(PATHS.e2ePrefix) ||
+    archive === RETIRED_TESTS_PATH
+  ) {
+    return RETIRED_MSGS.badGroup
+  }
+  const baseArchive = pathsUnder(baseFiles, archive)
+  if (baseArchive.length === 0) {
+    return `${RETIRED_MSGS.noArchive}${archive}${RETIRED_MSGS.close}`
+  }
+  const headArchive = pathsUnder(headFiles, archive)
+  const same =
+    headArchive.length === baseArchive.length &&
+    baseArchive.every((p) => headFiles[p] === baseFiles[p])
+  if (!same) {
+    return `${RETIRED_MSGS.archiveChanged}${archive}${RETIRED_MSGS.close}`
+  }
+  return null
+}
+
 /**
  * @param {ts.Expression} expr
  * @returns {string[]}
@@ -479,7 +578,13 @@ export function compareTestWeakening(baseFiles, headFiles, fail) {
     const hRaw = headFiles[p]
     if (bRaw !== undefined && hRaw === undefined) {
       if (!companionDeletedFor(p, baseFiles, headFiles)) {
-        fail(MSGS.ruleTestFileDeleted, `${MSGS.testFileDeletedPrefix}${p}`)
+        const why = retiredTestRejection(p, baseFiles, headFiles)
+        if (why !== null) {
+          fail(
+            MSGS.ruleTestFileDeleted,
+            `${MSGS.testFileDeletedPrefix}${p}${why}`,
+          )
+        }
       }
       continue
     }

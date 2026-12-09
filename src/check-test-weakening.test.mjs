@@ -14,6 +14,9 @@ import {
   MSGS,
   OWNER_APPROVAL_PREFIX,
   PATHS,
+  RETIRED_MSGS,
+  RETIRED_REASON_MIN,
+  RETIRED_TESTS_PATH,
   RETRIES_KEY,
   STATUS_DONE,
   STATUS_PREFIX,
@@ -36,7 +39,9 @@ import {
   isTrackedTestPath,
   listTrackedTestPaths,
   objectHasRetries,
+  parseRetiredTests,
   parseTestFile,
+  pathsUnder,
   slugFromBranch,
   staticStringArg,
 } from './check-test-weakening.mjs'
@@ -502,6 +507,195 @@ describe('compareTestWeakening', () => {
     expect(v).toContainEqual({
       ruleId: MSGS.ruleTestFileDeleted,
       message: `${MSGS.testFileDeletedPrefix}src/solo.test.ts`,
+    })
+  })
+
+  describe('retired-tests declaration', () => {
+    const REASON = 'Spec switch §3 SW2: old kit kept only as frozen archive'
+    const decl = (groups) => JSON.stringify({ retired: groups })
+    const group = (over = {}) => ({
+      reason: REASON,
+      frozenArchive: 'kit/archive',
+      tests: ['e2e/kit-old.spec.ts'],
+      ...over,
+    })
+    const base = {
+      'e2e/kit-old.spec.ts': `test('a', async () => {})\n`,
+      'e2e/live.spec.ts': `test('b', async () => {})\n`,
+      'kit/archive/index.html': '<html>old</html>\n',
+      'kit/archive/assets/kit.js': 'x()\n',
+      'src/live.ts': 'export const live = 1\n',
+    }
+    /**
+     * @param {Record<string, string | undefined>} b
+     * @param {Record<string, string | undefined>} h
+     */
+    const run = (b, h) => {
+      /** @type {{ ruleId: string, message: string }[]} */
+      const v = []
+      compareTestWeakening(b, h, (ruleId, message) =>
+        v.push({ ruleId, message }),
+      )
+      return v.filter((x) => x.ruleId === MSGS.ruleTestFileDeleted)
+    }
+    const headWithout = (extra = {}, drop = ['e2e/kit-old.spec.ts']) => {
+      /** @type {Record<string, string | undefined>} */
+      const h = { ...base, ...extra }
+      for (const d of drop) delete h[d]
+      return h
+    }
+
+    it('declared deletion with an unchanged frozen archive passes', () => {
+      expect(
+        run(base, headWithout({ [RETIRED_TESTS_PATH]: decl([group()]) })),
+      ).toEqual([])
+    })
+
+    it('plain deletion of a live test still fails with the plain message', () => {
+      expect(
+        run(
+          base,
+          headWithout({ [RETIRED_TESTS_PATH]: decl([group()]) }, [
+            'e2e/kit-old.spec.ts',
+            'e2e/live.spec.ts',
+          ]),
+        ),
+      ).toEqual([
+        {
+          ruleId: MSGS.ruleTestFileDeleted,
+          message: `${MSGS.testFileDeletedPrefix}e2e/live.spec.ts`,
+        },
+      ])
+    })
+
+    it('undeclared deletion fails when no declaration file exists', () => {
+      expect(run(base, headWithout())).toEqual([
+        {
+          ruleId: MSGS.ruleTestFileDeleted,
+          message: `${MSGS.testFileDeletedPrefix}e2e/kit-old.spec.ts`,
+        },
+      ])
+    })
+
+    it('fails when the archive changes, grows or is missing on base', () => {
+      const changed = run(
+        base,
+        headWithout({
+          [RETIRED_TESTS_PATH]: decl([group()]),
+          'kit/archive/assets/kit.js': 'y()\n',
+        }),
+      )
+      expect(changed[0].message).toBe(
+        `${MSGS.testFileDeletedPrefix}e2e/kit-old.spec.ts${RETIRED_MSGS.archiveChanged}kit/archive${RETIRED_MSGS.close}`,
+      )
+      const grown = run(
+        base,
+        headWithout({
+          [RETIRED_TESTS_PATH]: decl([group()]),
+          'kit/archive/new.js': 'z()\n',
+        }),
+      )
+      expect(grown[0].message).toContain(RETIRED_MSGS.archiveChanged)
+      const removed = headWithout(
+        { [RETIRED_TESTS_PATH]: decl([group()]) },
+        ['e2e/kit-old.spec.ts', 'kit/archive/assets/kit.js'],
+      )
+      expect(run(base, removed)[0].message).toContain(
+        RETIRED_MSGS.archiveChanged,
+      )
+      const missing = run(
+        base,
+        headWithout({
+          [RETIRED_TESTS_PATH]: decl([group({ frozenArchive: 'kit/nope' })]),
+        }),
+      )
+      expect(missing[0].message).toBe(
+        `${MSGS.testFileDeletedPrefix}e2e/kit-old.spec.ts${RETIRED_MSGS.noArchive}kit/nope${RETIRED_MSGS.close}`,
+      )
+    })
+
+    it('a trailing slash on frozenArchive is the same directory', () => {
+      expect(
+        run(
+          base,
+          headWithout({
+            [RETIRED_TESTS_PATH]: decl([group({ frozenArchive: 'kit/archive/' })]),
+          }),
+        ),
+      ).toEqual([])
+    })
+
+    it('rejects a short reason or an archive that is root, e2e or a test', () => {
+      for (const over of [
+        { reason: 'too short' },
+        { reason: '' },
+        { frozenArchive: '' },
+        { frozenArchive: '.' },
+        { frozenArchive: 'e2e' },
+        { frozenArchive: 'src/x.test.ts' },
+        { frozenArchive: RETIRED_TESTS_PATH },
+      ]) {
+        const v = run(
+          { ...base, 'src/x.test.ts': 'test()\n' },
+          {
+            ...headWithout({ [RETIRED_TESTS_PATH]: decl([group(over)]) }),
+            'src/x.test.ts': 'test()\n',
+          },
+        )
+        expect(v.map((x) => x.message)).toEqual([
+          `${MSGS.testFileDeletedPrefix}e2e/kit-old.spec.ts${RETIRED_MSGS.badGroup}`,
+        ])
+      }
+      expect(RETIRED_REASON_MIN).toBe(20)
+      expect(
+        run(
+          base,
+          headWithout({
+            [RETIRED_TESTS_PATH]: decl([group({ reason: 'x'.repeat(20) })]),
+          }),
+        ),
+      ).toEqual([])
+    })
+
+    it('an entry already on base does not cover a later deletion', () => {
+      const d = decl([group()])
+      const v = run(
+        { ...base, [RETIRED_TESTS_PATH]: d },
+        headWithout({ [RETIRED_TESTS_PATH]: d }),
+      )
+      expect(v[0].message).toBe(
+        `${MSGS.testFileDeletedPrefix}e2e/kit-old.spec.ts${RETIRED_MSGS.notNew}`,
+      )
+    })
+
+    it('an unparsable declaration fails with the parse error', () => {
+      const v = run(base, headWithout({ [RETIRED_TESTS_PATH]: '{' }))
+      expect(v[0].message.startsWith(
+        `${MSGS.testFileDeletedPrefix}e2e/kit-old.spec.ts${RETIRED_MSGS.parsePrefix}`,
+      )).toBe(true)
+      const shape = run(base, headWithout({ [RETIRED_TESTS_PATH]: '{}' }))
+      expect(shape[0].message).toBe(
+        `${MSGS.testFileDeletedPrefix}e2e/kit-old.spec.ts${RETIRED_MSGS.parsePrefix}expected { "retired": [...] }`,
+      )
+    })
+
+    it('parseRetiredTests tolerates missing fields; pathsUnder is prefix-exact', () => {
+      expect(parseRetiredTests(undefined)).toEqual({ groups: [], error: null })
+      expect(parseRetiredTests('{"retired":[{}]}')).toEqual({
+        groups: [{ reason: '', frozenArchive: '', tests: [] }],
+        error: null,
+      })
+      expect(
+        parseRetiredTests(
+          '{"retired":[{"reason":" r ","frozenArchive":"a\\\\b//","tests":["e2e\\\\x.spec.ts"]}]}',
+        ).groups,
+      ).toEqual([{ reason: 'r', frozenArchive: 'a/b', tests: ['e2e/x.spec.ts'] }])
+      expect(
+        pathsUnder(
+          { 'kit/archive': 'f', 'kit/archive/a': 'a', 'kit/archived': 'b', 'kit/archive/gone': undefined },
+          'kit/archive',
+        ),
+      ).toEqual(['kit/archive', 'kit/archive/a'])
     })
   })
 
