@@ -10,6 +10,7 @@ import {
   MUTATE_FILES_LIST,
   MSG_SKIP_PRODUCTION,
   buildStrykerArgs,
+  evaluateMissingReport,
   evaluateNoCoverageGate,
   planDiffMutation,
   temporaryExcludePaths,
@@ -150,6 +151,8 @@ export function runStrykerDiff(
 
   // Line ranges may yield zero mutants (comments / non-mutable). allowEmpty avoids
   // a hard fail; NoCoverage is still enforced on scored-range mutants below.
+  // Output is piped (then echoed) so a missing report can be told apart:
+  // 0 instrumented mutants is a skip, anything else stays red.
   const result = spawnSync(
     'pnpm',
     [
@@ -158,13 +161,25 @@ export function runStrykerDiff(
       'run',
       ...buildStrykerArgs(specs, true),
     ],
-    { stdio: 'inherit' },
+    {
+      stdio: ['inherit', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      maxBuffer: 512 * 1024 * 1024,
+    },
   )
+  const strykerLog = `${result.stdout ?? ''}${result.stderr ?? ''}`
+  process.stdout.write(result.stdout ?? '')
+  process.stderr.write(result.stderr ?? '')
   if ((result.status ?? 1) !== 0) return result.status ?? 1
 
   const reportPath = env.STRYKER_DIFF_REPORT ?? DEFAULT_MUTATION_REPORT
   if (!existsSync(reportPath)) {
-    console.error(`No mutation report at ${reportPath}`)
+    const missing = evaluateMissingReport(strykerLog, reportPath)
+    if (missing.ok) {
+      console.log(missing.message)
+      return 0
+    }
+    console.error(missing.message)
     return 1
   }
   const report = JSON.parse(readFileSync(reportPath, 'utf8'))
