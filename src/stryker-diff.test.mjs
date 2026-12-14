@@ -6,10 +6,14 @@ import { mutationScore } from './stryker-pr-summary.mjs'
 import {
   DIFF_CONFIG,
   MSG_NO_COVERAGE,
+  MSG_NO_REPORT,
   MSG_UNAUTHORIZED_EXCLUDE,
+  MSG_ZERO_MUTANTS_SKIP,
   buildStrykerArgs,
   countNoCoverage,
+  evaluateMissingReport,
   evaluateNoCoverageGate,
+  instrumentedMutantCount,
   exactBangExcludeTarget,
   findUnauthorizedExcludes,
   listNoCoverageMutants,
@@ -281,5 +285,53 @@ describe('stryker-diff-gate helpers', () => {
       { path: 'src/a.ts', line: '?', mutator: 'id-only' },
       { path: 'src/a.ts', line: '3', mutator: 'BooleanLiteral' },
     ])
+  })
+
+  describe('missing mutation report', () => {
+    const ESC = String.fromCharCode(27)
+    const zeroLog = [
+      `${ESC}[32m19:26:27 (2481) INFO ProjectReader${ESC}[39m Found 1 of 4599 file(s) to be mutated.`,
+      `${ESC}[32m19:26:27 (2481) INFO Instrumenter${ESC}[39m Instrumented 1 source file(s) with 0 mutant(s)`,
+      `${ESC}[33m19:27:06 (2517) WARN VitestTestRunner${ESC}[39m Vitest failed to find test files related to mutated files.`,
+      `${ESC}[32m19:27:06 (2481) INFO DryRunExecutor${ESC}[39m No tests were found`,
+    ].join('\n')
+    const report = 'reports/mutation/mutation.json'
+
+    it('0 instrumented mutants (export-only barrel) passes with a SKIP line', () => {
+      expect(instrumentedMutantCount(zeroLog)).toBe(0)
+      const verdict = evaluateMissingReport(zeroLog, report)
+      expect(verdict).toEqual({ ok: true, message: MSG_ZERO_MUTANTS_SKIP })
+      expect(verdict.message.startsWith('SKIP stryker-diff:')).toBe(true)
+    })
+
+    it('mutants instrumented but no report stays red', () => {
+      const log =
+        'INFO Instrumenter Instrumented 2 source file(s) with 14 mutant(s)'
+      expect(instrumentedMutantCount(log)).toBe(14)
+      expect(evaluateMissingReport(log, report)).toEqual({
+        ok: false,
+        message: `${MSG_NO_REPORT}${report}`,
+      })
+    })
+
+    it('no Instrumenter line (crash before instrumenting) stays red', () => {
+      expect(instrumentedMutantCount('ERROR something broke')).toBeNull()
+      expect(evaluateMissingReport('', report)).toEqual({
+        ok: false,
+        message: `${MSG_NO_REPORT}${report}`,
+      })
+    })
+
+    it('the last Instrumenter line wins', () => {
+      const zeroThenSome =
+        'Instrumented 1 source file(s) with 0 mutant(s)\nInstrumented 3 source file(s) with 5 mutant(s)'
+      expect(instrumentedMutantCount(zeroThenSome)).toBe(5)
+      expect(evaluateMissingReport(zeroThenSome, report).ok).toBe(false)
+      expect(
+        instrumentedMutantCount(
+          'Instrumented 3 source file(s) with 5 mutant(s)\nInstrumented 1 source file(s) with 0 mutant(s)',
+        ),
+      ).toBe(0)
+    })
   })
 })

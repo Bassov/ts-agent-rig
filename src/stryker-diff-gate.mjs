@@ -208,3 +208,41 @@ export function temporaryExcludesMissingBangs(paths, patterns) {
   }
   return paths.filter((p) => !bangs.has(p)).sort()
 }
+
+export const MSG_ZERO_MUTANTS_SKIP =
+  'SKIP stryker-diff: no mutation report and Stryker instrumented 0 mutants on the changed files (re-exports / types only); nothing to score.'
+export const MSG_NO_REPORT = 'No mutation report at '
+
+// Strips ANSI colour codes from Stryker's log (built from the ESC char code so
+// no control character sits in a regex literal).
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g')
+const INSTRUMENTED = /Instrumented (\d+) source file\(s\) with (\d+) mutant\(s\)/g
+
+/**
+ * Mutant count from Stryker's "Instrumented N source file(s) with M mutant(s)"
+ * log line (last one wins), or null when the line is absent.
+ * @param {string} log
+ * @returns {number | null}
+ */
+export function instrumentedMutantCount(log) {
+  let count = null
+  for (const match of log.replace(ANSI, '').matchAll(INSTRUMENTED)) {
+    count = Number(match[2])
+  }
+  return count
+}
+
+/**
+ * Stryker exited 0 but wrote no report. That is a pass only when its log
+ * proves 0 mutants were instrumented (the vitest runner then finds no related
+ * tests and skips the report); any other missing report stays red.
+ * @param {string} log
+ * @param {string} reportPath
+ * @returns {{ ok: boolean, message: string }}
+ */
+export function evaluateMissingReport(log, reportPath) {
+  if (instrumentedMutantCount(log) === 0) {
+    return { ok: true, message: MSG_ZERO_MUTANTS_SKIP }
+  }
+  return { ok: false, message: `${MSG_NO_REPORT}${reportPath}` }
+}
