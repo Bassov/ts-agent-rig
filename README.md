@@ -50,6 +50,15 @@ evidence → archive → `roadmap done` → commit → `check:integrity` →
   `PR_POLICY_BRANCH` = the current branch, the same as the pre-push hook.
   Explicit env values win.
 
+## Gate-ratchet waivers (`ts-rig-gate pr-policy`)
+
+- **Flaky journal:** a PR may add specs to `quality/gates.json`
+  `e2e.flakySpecs` when the body has one line per added spec,
+  `Flaky-journal: <spec> https://github.com/<owner>/<repo>/actions/runs/<id>`,
+  and `gates.json` changes nothing else. The run must be from the same repo, on
+  `main` (not a PR run), and failed or re-run. CI refuses a run it cannot read;
+  a local run without `gh` accepts the URL form and leaves the proof to CI.
+
 ## Programmatic
 
 ```js

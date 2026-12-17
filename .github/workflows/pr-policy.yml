@@ -49,6 +49,8 @@ jobs:
           PR_POLICY_BODY: ${{ github.event.pull_request.body }}
           PR_POLICY_BRANCH: ${{ github.head_ref }}
           PR_POLICY_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # Read-only: `gh run view` checks Flaky-journal run URLs (failed on main).
+          GH_TOKEN: ${{ github.token }}
         run: |
           MB=$(git merge-base "$PR_POLICY_BASE_SHA" refs/gate-ratchet/head)
           pnpm exec ts-rig-gate pr-policy \
