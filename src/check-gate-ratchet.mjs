@@ -1609,15 +1609,37 @@ export function readTreeFromGitRef(cwd, ref, paths) {
       .map((s) => s.trim())
       .filter(Boolean)
   }
-  for (const p of list) {
-    const show = spawnSync('git', ['show', `${ref}:${p}`], {
+  // One `git cat-file --batch` per chunk: a `git show` per file took 95 s on a
+  // 5,900-file host, in every pre-push and CI run.
+  for (let i = 0; i < list.length; i += 1000) {
+    const chunk = list.slice(i, i + 1000)
+    const cat = spawnSync('git', ['cat-file', '--batch'], {
       cwd,
-      encoding: 'utf8',
       env,
-      maxBuffer: 20 * 1024 * 1024,
+      input: chunk.map((p) => `${ref}:${p}\n`).join(''),
+      maxBuffer: 1024 * 1024 * 1024,
     })
-    if (show.status !== 0) continue
-    files[p.replaceAll('\\', '/')] = show.stdout
+    if (cat.status !== 0) {
+      throw new Error(
+        `git cat-file failed for ${ref}: ${cat.error?.message ?? cat.stderr}`,
+      )
+    }
+    let at = 0
+    for (const p of chunk) {
+      const eol = cat.stdout.indexOf(10, at)
+      if (eol < 0) throw new Error(`git cat-file: no answer for ${ref}:${p}`)
+      const [, type, size] =
+        / (blob|tree|commit|tag) (\d+)$/.exec(
+          cat.stdout.toString('utf8', at, eol),
+        ) ?? []
+      at = eol + 1
+      if (!type) continue // missing
+      const end = at + Number(size)
+      if (type === 'blob') {
+        files[p.replaceAll('\\', '/')] = cat.stdout.toString('utf8', at, end)
+      }
+      at = end + 1
+    }
   }
   return files
 }

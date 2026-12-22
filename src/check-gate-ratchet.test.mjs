@@ -2024,6 +2024,20 @@ describe('readTreeFromDir / readTreeFromGitRef / pr-policy', () => {
     expect(files['quality/gates.json']).toBe('{}\n')
   })
 
+  it('readTreeFromGitRef keeps empty, multi-line, UTF-8 and spaced files apart and skips missing paths', () => {
+    const seedFiles = {
+      'a empty.txt': '',
+      'b.txt': 'deadbeef blob 3\nno newline at the end',
+      'c.txt': 'щ — 🙂\n\n',
+      'd.txt': 'last\n',
+    }
+    const repo = initTmpRepo(tmpDirs, { prefix: 'ratchet-git-', seedFiles })
+    expect(readTreeFromGitRef(repo, 'HEAD')).toMatchObject(seedFiles)
+    expect(
+      readTreeFromGitRef(repo, 'HEAD', ['b.txt', 'missing.txt', 'd.txt']),
+    ).toEqual({ 'b.txt': seedFiles['b.txt'], 'd.txt': seedFiles['d.txt'] })
+  })
+
   it('readTreeFromGitRef throws when ls-tree fails', () => {
     const repo = initTmpRepo(tmpDirs, { prefix: 'ratchet-bad-' })
     expect(() => readTreeFromGitRef(repo, 'missing-ref-zzz')).toThrow(
