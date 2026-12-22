@@ -24,35 +24,22 @@ function tree(files: Files) {
   return root
 }
 
-describe('renamed tests (ratchet-test-rename-deleted)', () => {
-  const text = `import { a } from './old/a'\nvi.mock('../b')\nit('works', () => expect(a('./x')).toBe(1))\n`
-  const deleted = (base: Files, head: Files) => {
+describe('renamed tests', () => {
+  // The runner's include/exclude is host config the ratchet cannot evaluate:
+  // each of these targets is green text that may never run.
+  const text = `it('works', () => expect(1).toBe(1))\n`
+  it.each([
+    ['src/a.test.ts', 'src/b.test.ts'],
+    ['src/a.test.ts', 'src/a.test.mjs'],
+    ['src/a.test.ts', 'src/dist/a.test.ts'],
+    ['src/a.test.ts', 'src/A.test.ts'],
+    ['scripts/a.test.mjs', 'scripts/a.test.ts'],
+    ['e2e/a.spec.ts', 'e2e/burn-in-fixtures/a.spec.ts'],
+    ['e2e/a.spec.ts', 'src/a.test.ts'],
+  ])('%s → %s is a deletion', (from, to) => {
     const out: string[] = []
-    compareTestWeakening(base, head, (ruleId: string, message: string) => out.push(`${ruleId} ${message}`))
-    return out.filter((m) => m.startsWith('test-file-deleted'))
-  }
-
-  it('a pure rename or move passes', () => {
-    expect(deleted({ 'src/a.test.ts': text }, { 'src/b.test.ts': text })).toEqual([])
-    const moved = text.replace('./old/a', '../../a').replace('../b', '../../b')
-    expect(deleted({ 'src/a.test.ts': text }, { 'src/x/a.test.ts': moved })).toEqual([])
-  })
-
-  it.each<[string, Files]>([
-    ['dropped assertion', { 'src/b.test.ts': text.replace('.toBe(1)', '') }],
-    ['relative string outside an import', { 'src/b.test.ts': text.replace('./x', './y') }],
-    ['another runner', { 'scripts/b.test.ts': text }],
-    ['not a test path', { 'src/b.ts': text }],
-    ['no new file', {}],
-  ])('still a deletion: %s', (_name, head) => {
-    expect(deleted({ 'src/a.test.ts': text }, head)).toHaveLength(1)
-  })
-
-  it('one new file stands for one deleted file; an old twin for none', () => {
-    const base = { 'src/a.test.ts': text, 'src/b.test.ts': text }
-    expect(deleted(base, { 'src/c.test.ts': text })).toHaveLength(1)
-    expect(deleted(base, { 'src/b.test.ts': text })).toHaveLength(1)
-    expect(deleted({ 'src/a.test.ts': '' }, { 'src/b.test.ts': '' })).toHaveLength(1)
+    compareTestWeakening({ [from]: text }, { [to]: text }, (ruleId: string) => out.push(ruleId))
+    expect(out).toEqual(['test-file-deleted'])
   })
 })
 

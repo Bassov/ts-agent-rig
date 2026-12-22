@@ -109,7 +109,7 @@ evidence → archive → `roadmap done` (not with a task file) → commit → `c
   `PR_POLICY_BRANCH` = the current branch, the same as the pre-push hook.
   Explicit env values win.
 
-## Gate-ratchet waivers and renames (`ts-rig-gate pr-policy`)
+## Gate-ratchet waivers (`ts-rig-gate pr-policy`)
 
 - **Owner approval:** a PR-body line `Owner-approved scope change: <reason>`
   waives `gates-json-weaker`, `stryker-weaker`, `item-criteria-loosened`,
@@ -118,10 +118,9 @@ evidence → archive → `roadmap done` (not with a task file) → commit → `c
   added skips, retries or suppressions still fail. A PR that deletes specs must
   also list what replaces each of them; the reviewer checks that list, not the
   ratchet.
-- **Renamed tests** are not deleted tests: a new test file for the same runner
-  (`src/`, `scripts/` or `e2e/`) with the same text, relative import paths
-  aside, stands for the deleted one. A rename that also edits the test is a
-  delete.
+- **A renamed or moved test counts as deleted** and needs the Owner line: the
+  ratchet cannot tell whether the runner's config still picks the new path up
+  (`src/a.test.mjs` next to a `*.test.ts` include never runs).
 - **Flaky journal:** a PR may add specs to `quality/gates.json`
   `e2e.flakySpecs` when the body has one line per added spec,
   `Flaky-journal: <spec> https://github.com/<owner>/<repo>/actions/runs/<id>`,
