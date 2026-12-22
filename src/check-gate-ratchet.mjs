@@ -1349,7 +1349,13 @@ export function compareGateTrees(baseFiles, headFiles, opts = {}) {
       fail('gate-file-gone', `${MSGS.gateFileMissingPrefix}${gf}`)
     }
   }
-  // Tools read a symlink's target, this check would read the link's own text.
+  // Tools read a symlink's target, this check would read the link's own text:
+  // no gate file may be a link, and no new link may hide what a source says.
+  for (const [p, entry] of Object.entries(opts.headEntries ?? {})) {
+    if (entry.startsWith('120000') && !opts.baseEntries?.[p]?.startsWith('120000')) {
+      fail('gate-file-gone', `new symlink, its target is not checked: ${p}`)
+    }
+  }
   for (const gf of [...GATE_FILES, 'e2e/flaky.json']) {
     const entry = opts.headEntries?.[gf]
     if (entry !== undefined && !entry.startsWith('100')) {
@@ -1600,7 +1606,7 @@ export function readTreeFromDir(root) {
  * @returns {Record<string, string>}
  */
 export function listTree(cwd, ref) {
-  const ls = spawnSync('git', ['ls-tree', '-r', '-z', ref], {
+  const ls = spawnSync('git', ['ls-tree', '-r', '-z', '--full-tree', ref], {
     cwd,
     encoding: 'utf8',
     env: stripGitKeys({ ...process.env }),
@@ -1613,7 +1619,13 @@ export function listTree(cwd, ref) {
   const entries = Object.create(null)
   for (const line of ls.stdout.split('\0')) {
     const tab = line.indexOf('\t')
-    if (tab > 0) entries[line.slice(tab + 1)] = line.slice(0, tab)
+    if (tab < 0) continue
+    const name = line.slice(tab + 1)
+    // Two names that are not UTF-8 could decode to one and hide a change.
+    if (name.includes('\uFFFD')) {
+      throw new Error(`git ls-tree: a file name in ${ref} is not UTF-8: ${name}`)
+    }
+    entries[name] = line.slice(0, tab)
   }
   return entries
 }

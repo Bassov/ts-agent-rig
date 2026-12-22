@@ -108,6 +108,31 @@ describe('a quarantine PR changes nothing else', () => {
   })
 })
 
+describe('nothing hides from the comparison', () => {
+  it('fails a source replaced by a symlink; an old symlink may stay', () => {
+    fs.symlinkSync('run.sh', path.join(repo, 'link.ts'))
+    const head = commit()
+    expect(compare(base, head, '')).toEqual(['new symlink, its target is not checked: link.ts'])
+    write({ 'more.txt': 'x' })
+    expect(compare(head, commit(), '')).toEqual([])
+  })
+
+  it('reads the whole tree from a subdirectory', () => {
+    write({ 'lib/x.txt': 'x' })
+    const head = commit()
+    expect(Object.keys(listTree(path.join(repo, 'lib'), head))).toContain('quality/gates.json')
+  })
+
+  it('refuses a file name that is not UTF-8', () => {
+    const oid = git(['hash-object', '-w', '--stdin'], 'x')
+    const line = Buffer.concat([Buffer.from(`100644 ${oid}\te2e/`), Buffer.from([0xfe]), Buffer.from('.spec.ts\0')])
+    const r = spawnSync('git', ['update-index', '-z', '--index-info'], { cwd: repo, input: line, env: stripGitKeys({ ...process.env }) })
+    expect(r.status).toBe(0)
+    const head = commit(false)
+    expect(() => listTree(repo, head)).toThrow(/not UTF-8/)
+  })
+})
+
 describe('gate files are regular files', () => {
   it.each(['quality/gates.json', 'e2e/flaky.json'])('fails %s as a symlink', (file) => {
     // The link text itself is the strong JSON; the tools would follow the link.
