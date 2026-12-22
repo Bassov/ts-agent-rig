@@ -117,6 +117,23 @@ describe('Flaky-journal waiver for e2e.flakySpecs', () => {
     expect(r.violations.some((v) => /also changes src\/a\.ts/.test(v.message))).toBe(true)
   })
 
+  it('the mirror e2e/flaky.json may change along, only as an exact copy of the list', () => {
+    const body = `Flaky-journal: ${SPEC} ${RUN}`
+    const withMirror = (text: string) =>
+      ratchet(gates([SPEC]), body, { other: { 'e2e/flaky.json': text } })
+    expect(withMirror(`[\n  "${SPEC}"\n]\n`)).toEqual({ ok: true, violations: [] })
+    for (const bad of [`["${SPEC}", "e2e/b.spec.ts"]`, '[]', '{}', `["${SPEC}"] //`, '']) {
+      const r = withMirror(bad)
+      expect(r.ok, bad).toBe(false)
+      expect(r.violations.some((v) => /also changes e2e\/flaky\.json/.test(v.message)), bad).toBe(true)
+    }
+    const r = ratchet(gates([SPEC]), body, {
+      other: { 'e2e/flaky.json': `["${SPEC}"]`, 'e2e/a.spec.ts': 'x' },
+    })
+    expect(r.violations.some((v) => /also changes e2e\/a\.spec\.ts/.test(v.message))).toBe(true)
+    expect(ratchet(gates([SPEC]), '', { other: { 'e2e/flaky.json': `["${SPEC}"]` } }).ok).toBe(false)
+  })
+
   it('refuses a glob and hands the spec to the verifier', () => {
     const glob = 'e2e/**/*.spec.ts'
     expect(ratchet(gates([glob]), `Flaky-journal: ${glob} ${RUN}`).ok).toBe(false)
