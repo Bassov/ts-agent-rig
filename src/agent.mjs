@@ -19,6 +19,7 @@ import {
 import {
   archiveOpenSpecChange,
   ensureOpenSpecChange,
+  isChangeStub,
   loadNativeArtifactInstructions,
   openSpecChangeStatus,
 } from "./openspec-native.mjs";
@@ -30,6 +31,8 @@ import {
 } from "./mutation-miss.mjs";
 import { checkTasksEvidence } from "./quality-self-check.mjs";
 import { runCiWait } from "./ci-wait.mjs";
+import { findRoadmapItemPath } from "./e2e-burn-in-count.mjs";
+import { parseItemFile } from "./roadmap.mjs";
 import { parseManualScenarios } from "./manual-qa-scenarios.mjs";
 import {
   assertTaskReady,
@@ -1061,11 +1064,27 @@ export function statsExitCode(summary) {
   return 0;
 }
 
+/**
+ * Touch-set paths of design.md: `| \`path\` | why |` rows anywhere, and under
+ * a "Touch-set" heading also `- \`path\`` / `- Files: \`a\`, \`b\`` bullets.
+ */
 export function parseTouchSetPaths(designText) {
   const paths = [];
+  const add = (p) => {
+    if (!p.includes("…") && p !== "File" && !paths.includes(p)) paths.push(p);
+  };
+  let inTouchSet = false;
   for (const line of designText.split("\n")) {
-    const m = /^\|\s*`([^`]+)`\s*\|/.exec(line);
-    if (m && !m[1].includes("…") && m[1] !== "File") paths.push(m[1]);
+    if (/^#{1,6}\s/.test(line)) inTouchSet = /touch-set/i.test(line);
+    const row = /^\|\s*`([^`]+)`\s*\|/.exec(line);
+    if (row) add(row[1]);
+    if (!inTouchSet) continue;
+    const bullet =
+      /^\s*[-*]\s+(?:\*{0,2}Files:?\*{0,2}:?\s*)?(`[^`]+`(?:\s*,\s*`[^`]+`)*)/i.exec(
+        line,
+      );
+    for (const m of bullet?.[1].matchAll(/`([^`]+)`/g) ?? [])
+      if (/^[^\s()]*[./][^\s()]*$/.test(m[1])) add(m[1]);
   }
   return paths;
 }
@@ -1948,12 +1967,31 @@ export function parseDeltaRequirementNames(text) {
   return { added, modified, removed };
 }
 
+/** Requirement name → its block, whitespace collapsed. */
+function requirementBlocks(text) {
+  const blocks = new Map();
+  let name = null;
+  for (const line of String(text).split("\n")) {
+    const m = /^###\s+Requirement:\s+(.+?)\s*$/.exec(line);
+    if (m) {
+      name = m[1];
+      blocks.set(name, "");
+    } else if (/^#{1,3}\s/.test(line)) name = null;
+    else if (name) blocks.set(name, `${blocks.get(name)} ${line}`);
+  }
+  for (const [k, v] of blocks) blocks.set(k, v.replace(/\s+/g, " ").trim());
+  return blocks;
+}
+
 /**
  * Delta-spec sync check (archive precondition): each capability under
  * openspec/changes/<slug>/specs/ must already be merged into openspec/specs/.
  * No change dir / .skip-specs / empty specs → ok ("No delta specs").
+ * `branchFiles` (paths the branch changed, null = unknown): a requirement that
+ * is in the main spec under the same name but with another text, in a file the
+ * branch never touched, was not synced either.
  */
-export function assertDeltaSpecsSynced(root, slug) {
+export function assertDeltaSpecsSynced(root, slug, branchFiles = null) {
   const changeDir = path.join(root, "openspec", "changes", slug);
   if (!fs.existsSync(changeDir)) {
     return { ok: true, note: `no change dir for ${slug}` };
@@ -1984,15 +2022,24 @@ export function assertDeltaSpecsSynced(root, slug) {
     }
     const main = fs.readFileSync(mainPath, "utf8");
     const { added, modified, removed } = parseDeltaRequirementNames(delta);
+    const mainBlocks = requirementBlocks(main);
+    const deltaBlocks = requirementBlocks(delta);
+    const untouched =
+      branchFiles !== null &&
+      !branchFiles.includes(`openspec/specs/${cap}/spec.md`);
     for (const name of [...added, ...modified]) {
-      if (!main.includes(`### Requirement: ${name}`)) {
+      if (!mainBlocks.has(name)) {
         problems.push(
           `openspec/specs/${cap}/spec.md missing Requirement: ${name}`,
+        );
+      } else if (untouched && mainBlocks.get(name) !== deltaBlocks.get(name)) {
+        problems.push(
+          `openspec/specs/${cap}/spec.md still has the old text of Requirement: ${name}`,
         );
       }
     }
     for (const name of removed) {
-      if (main.includes(`### Requirement: ${name}`)) {
+      if (mainBlocks.has(name)) {
         problems.push(
           `openspec/specs/${cap}/spec.md still has removed Requirement: ${name}`,
         );
@@ -2026,6 +2073,26 @@ function resolveFinalizeTask(o, deps) {
     fail(`slug mismatch: positional ${o._[1]} vs --change ${o.change}`);
   }
   return { slug, task };
+}
+
+/**
+ * A task re-tagged to lite after preflight still has the untracked change stub
+ * preflight wrote; it would only fail the clean-tree check. Tracked files and
+ * a change with any content stay.
+ */
+function dropLiteChangeStub(slug, task, deps) {
+  const { root, cwd, env, exec, quiet } = deps;
+  if (!isChangeStub(root, slug)) return false;
+  const itemPath = task ? null : findRoadmapItemPath(root, slug);
+  const tag =
+    task?.tag ??
+    (itemPath ? parseItemFile(fs.readFileSync(itemPath, "utf8")).tag : null);
+  if (!isLiteTrack({ tag })) return false;
+  const rel = `openspec/changes/${slug}`;
+  const tracked = sh(exec, cwd, env, quiet, "git", ["ls-files", "--", rel]);
+  if (tracked.code !== 0 || tracked.stdout.trim()) return false;
+  archiveOpenSpecChange(root, slug);
+  return true;
 }
 
 /** Finalize check stages after the archive commit, in order (host scripts). */
@@ -2172,7 +2239,9 @@ export function cmdFinalize(o, deps) {
   assertEnv(exec, root, cwd, env, quiet);
   const { slug, task } = resolveFinalizeTask(o, deps);
 
-  const dirty0 = porcelain(exec, cwd, env, quiet);
+  let dirty0 = porcelain(exec, cwd, env, quiet);
+  if (dirty0 && dropLiteChangeStub(slug, task, deps))
+    dirty0 = porcelain(exec, cwd, env, quiet);
   if (dirty0) {
     const paths = dirty0.split("\n").map((l) => l.trim().slice(2).trim());
     fail(
@@ -2181,7 +2250,18 @@ export function cmdFinalize(o, deps) {
     );
   }
 
-  const sync = assertDeltaSpecsSynced(root, slug);
+  const specDiff = sh(exec, cwd, env, quiet, "git", [
+    "diff",
+    "--name-only",
+    "origin/main...HEAD",
+    "--",
+    "openspec/specs",
+  ]);
+  const sync = assertDeltaSpecsSynced(
+    root,
+    slug,
+    specDiff.code === 0 ? specDiff.stdout.split("\n").map((l) => l.trim()) : null,
+  );
 
   // The change dir is deleted by archive below, so its tick evidence is
   // checked here; quality:self-check then only sees change dirs this branch
@@ -2716,6 +2796,9 @@ export function cmdReviewBrief(o, deps) {
   let touchNote = null;
   if (fs.existsSync(designAbs)) {
     touchPaths = parseTouchSetPaths(fs.readFileSync(designAbs, "utf8"));
+    if (!touchPaths.length)
+      touchNote =
+        "design.md lists no touch-set paths (| `path` | why | rows); treating all paths as outside touch-set";
   } else {
     touchNote = "design.md missing; treating all paths as outside touch-set";
   }

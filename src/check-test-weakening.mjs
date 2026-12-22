@@ -192,6 +192,52 @@ export function companionDeletedFor(testPath, baseFiles, headFiles) {
   return false
 }
 
+/** Which runner picks a tracked test up; a rename must not change it. */
+function testKind(p) {
+  if (p.startsWith(PATHS.e2ePrefix)) return PATHS.e2ePrefix
+  return p.startsWith(PATHS.srcPrefix) ? PATHS.srcPrefix : PATHS.scriptsPrefix
+}
+
+/**
+ * Test text with relative module specifiers blanked: moving a file may only
+ * change those.
+ * @param {string} source
+ */
+export function normalizeMovedTest(source) {
+  return coerceText(source)
+    .replaceAll('\r\n', '\n')
+    .replace(
+      /(\bfrom\s*|\bimport\s*\(?\s*|\bvi\.(?:mock|doMock|unmock|importActual|importMock)(?:<[^()]*>)?\(\s*)(['"])\.{1,2}\/[^'"\n]*\2/g,
+      '$1$2$2',
+    )
+}
+
+/**
+ * Path a deleted test was renamed to: a tracked test new on head, for the same
+ * runner, with the same text apart from relative import paths. Each new file
+ * stands for one deleted file.
+ * @param {string} testPath
+ * @param {Record<string, string | undefined>} baseFiles
+ * @param {Record<string, string | undefined>} headFiles
+ * @param {Set<string>} [used]
+ * @returns {string | null}
+ */
+export function renamedTestPath(
+  testPath,
+  baseFiles,
+  headFiles,
+  used = new Set(),
+) {
+  const text = normalizeMovedTest(coerceText(baseFiles[testPath]))
+  if (!text.trim()) return null
+  for (const p of listTrackedTestPaths(headFiles)) {
+    if (baseFiles[p] !== undefined || used.has(p)) continue
+    if (testKind(p) !== testKind(testPath)) continue
+    if (normalizeMovedTest(coerceText(headFiles[p])) === text) return p
+  }
+  return null
+}
+
 /**
  * @param {ts.Expression} expr
  * @returns {string[]}
@@ -474,11 +520,15 @@ export function compareTestWeakening(baseFiles, headFiles, fail) {
     ...listTrackedTestPaths(headFiles),
   ])
 
+  /** @type {Set<string>} */
+  const renamedTo = new Set()
   for (const p of paths) {
     const bRaw = baseFiles[p]
     const hRaw = headFiles[p]
     if (bRaw !== undefined && hRaw === undefined) {
-      if (!companionDeletedFor(p, baseFiles, headFiles)) {
+      const moved = renamedTestPath(p, baseFiles, headFiles, renamedTo)
+      if (moved) renamedTo.add(moved)
+      else if (!companionDeletedFor(p, baseFiles, headFiles)) {
         fail(MSGS.ruleTestFileDeleted, `${MSGS.testFileDeletedPrefix}${p}`)
       }
       continue

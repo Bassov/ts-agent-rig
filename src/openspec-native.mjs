@@ -32,7 +32,12 @@ Roadmap: \`docs/roadmap/<M>/<slug>.md\` (scope / Done when / Browser / Perf SoT)
 
 ## Touch-set & Test Plan
 
-- Files: …
+One row per file, full repo path (review-brief reads these rows):
+
+| File | Why |
+| --- | --- |
+| \`…\` | … |
+
 - Reuse: …
 - Tests (unit / PBT / e2e): …
 `,
@@ -94,6 +99,8 @@ export function rulesForArtifact(config, artifactId) {
   return list.map((r) => String(r))
 }
 
+const CHANGE_STUB = 'schema: spec-driven\ncreated: native\n'
+
 /**
  * @param {string} root
  * @param {string} slug
@@ -104,9 +111,26 @@ export function ensureOpenSpecChange(root, slug) {
   fs.mkdirSync(dir, { recursive: true })
   const meta = path.join(dir, '.openspec.yaml')
   if (!fs.existsSync(meta)) {
-    fs.writeFileSync(meta, 'schema: spec-driven\ncreated: native\n', 'utf8')
+    fs.writeFileSync(meta, CHANGE_STUB, 'utf8')
   }
   return dir
+}
+
+/**
+ * True when the change dir holds only the marker preflight wrote (a task
+ * re-tagged to lite after preflight leaves it behind).
+ * @param {string} root
+ * @param {string} slug
+ */
+export function isChangeStub(root, slug) {
+  const dir = path.join(root, 'openspec', 'changes', slug)
+  if (!fs.existsSync(dir)) return false
+  const names = fs.readdirSync(dir)
+  return (
+    names.length === 1 &&
+    names[0] === '.openspec.yaml' &&
+    fs.readFileSync(path.join(dir, names[0]), 'utf8') === CHANGE_STUB
+  )
 }
 
 /**
