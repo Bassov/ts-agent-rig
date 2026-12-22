@@ -127,8 +127,9 @@ evidence → archive → `roadmap done` (not with a task file) → commit → `c
 - **Flaky journal:** a PR may add specs to `quality/gates.json`
   `e2e.flakySpecs` when the body has one line per added spec,
   `Flaky-journal: <spec> https://github.com/<owner>/<repo>/actions/runs/<id>`,
-  and the PR changes nothing else (`.md` files under `docs/` and `openspec/`
-  aside). The run must be the repo's own `main` run (push, schedule or
+  and the PR changes nothing else (`e2e/flaky.json`, the exact copy of the list
+  that `gate-values` asks for, and `.md` files under `docs/` and `openspec/`
+  aside). A local run reads the line from the commit message, CI from the PR body. The run must be the repo's own `main` run (push, schedule or
   dispatch) of the last 7 days, and the log of one of its failed jobs, in any
   attempt, must list that spec as failed. CI refuses a run or log it cannot
   read; a local run without `gh` accepts the URL form and leaves the proof to CI.

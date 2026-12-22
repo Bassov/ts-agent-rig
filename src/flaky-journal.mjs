@@ -9,8 +9,8 @@
  * `main` run is the CI-visible proof. The PR author writes the line, so the
  * line proves nothing by itself: the log of a failed job of that run must list
  * the spec as failed, the run must be a recent one of this repo's `main`, and
- * the PR must change nothing but flakySpecs (and notes), so that it cannot
- * quarantine a spec it breaks itself. Where the run cannot be read (no gh, no
+ * the PR must change nothing but flakySpecs (its mirror `e2e/flaky.json` and
+ * notes aside), so that it cannot quarantine a spec it breaks itself. Where the run cannot be read (no gh, no
  * token, no `actions: read`, network) CI refuses the waiver; only a local run,
  * which CI repeats, accepts the URL form.
  */
@@ -26,6 +26,8 @@ const MAIN_EVENTS = Object.freeze(['push', 'schedule', 'workflow_dispatch'])
 const SPEC_RE = /^e2e\/[\w./-]+\.spec\.ts$/
 /** Files a quarantine PR may touch besides quality/gates.json. */
 const NOTE_RE = /^(?:docs|openspec)\/.*\.md$/
+/** gate-values wants this file equal to `e2e.flakySpecs`, so a quarantine PR has to change both. */
+const MIRROR = 'e2e/flaky.json'
 
 const LINE_RE =
   /^Flaky-journal:\s+(\S+)\s+https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/actions\/runs\/(\d+)(?:\/\S*)?\s*$/
@@ -82,7 +84,25 @@ function sortKeys(v) {
 }
 
 /**
- * Files other than gates.json and notes that differ between the trees.
+ * True when head's mirror file is exactly head's `e2e.flakySpecs`, nothing more.
+ * @param {Record<string, string | undefined>} headFiles
+ */
+function mirrorsFlakySpecs(headFiles) {
+  try {
+    const gates = JSON.parse(headFiles['quality/gates.json'] ?? '')
+    const list = gates.e2e.flakySpecs
+    return (
+      Array.isArray(list) &&
+      JSON.stringify(JSON.parse(headFiles[MIRROR] ?? '')) ===
+        JSON.stringify(list)
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Files other than gates.json, its flakySpecs mirror and notes that differ between the trees.
  * @param {Record<string, string | undefined>} baseFiles
  * @param {Record<string, string | undefined>} headFiles
  * @returns {string[]}
@@ -93,7 +113,8 @@ export function filesBesideQuarantine(baseFiles, headFiles) {
       (p) =>
         p !== 'quality/gates.json' &&
         !NOTE_RE.test(p) &&
-        baseFiles[p] !== headFiles[p],
+        baseFiles[p] !== headFiles[p] &&
+        !(p === MIRROR && mirrorsFlakySpecs(headFiles)),
     )
     .sort()
 }
