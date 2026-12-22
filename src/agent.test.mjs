@@ -86,6 +86,9 @@ function tmpRoot(withGit = false) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-cli-"));
   tmpDirs.push(d);
   fs.writeFileSync(path.join(d, ".nvmrc"), "22\n");
+  // A roadmap host: commands refuse a host with neither roadmap nor task file.
+  fs.mkdirSync(path.join(d, "docs"), { recursive: true });
+  fs.writeFileSync(path.join(d, "docs", "roadmap.md"), "# Roadmap\n");
   fs.mkdirSync(path.join(d, "openspec", "changes"), { recursive: true });
   fs.writeFileSync(
     path.join(d, "openspec", "config.yaml"),
@@ -4841,6 +4844,10 @@ describe("linked worktree preflight without --slug on an unknown branch", () => 
   it("refuses instead of switching branches", () => {
     const primary = gitInitRepo();
     gitExec(["branch", "-M", "main"], primary);
+    fs.mkdirSync(path.join(primary, "docs"), { recursive: true });
+    fs.writeFileSync(path.join(primary, "docs/roadmap.md"), "# Roadmap\n");
+    gitExec(["add", "docs"], primary);
+    gitExec(["commit", "-m", "roadmap"], primary);
     const wt = path.join(
       os.tmpdir(),
       `agent-wt-chore-${path.basename(primary)}`,

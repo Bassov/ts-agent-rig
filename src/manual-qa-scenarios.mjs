@@ -5,15 +5,26 @@
 export const MANUAL_QA_CPU_THROTTLE = 4
 
 /**
- * @param {string} text
+ * @param {string | null | undefined} text
+ * @param {{ bullets?: boolean }} [opts] `bullets` (task file): also read
+ *   `- **Browser check:** …` / `- **Perf:** …`; "none" and "n/a" are no scenario
  * @returns {string[]}
  */
-export function parseManualScenarios(text) {
+export function parseManualScenarios(text, opts = {}) {
   /** @type {string[]} */
   const out = []
   const lines = String(text ?? '').split('\n')
   let inManual = false
-  for (const line of lines) {
+  for (const raw of lines) {
+    const line = opts.bullets
+      ? raw.replace(/^[-*]\s+(?=\*\*(?:Browser check|Perf):\*\*)/i, '')
+      : raw
+    if (
+      opts.bullets &&
+      /^\*\*(?:Browser check|Perf):\*\*\s*(?:(?:none|n\/a)\b.*)?$/i.test(line)
+    ) {
+      continue
+    }
     if (/^##\s+Manual test scenarios\b/i.test(line)) {
       inManual = true
       continue

@@ -12,6 +12,7 @@ import { readReviewChecklistIds } from './review-checklist.mjs'
 import { runPrPolicyCheck } from './check-gate-ratchet.mjs'
 import { computeDiffSize, checkPlanSize } from './check-diff-size.mjs'
 import { stripGitKeys } from './strip-git-env.mjs'
+import { taskForBranch } from './task-file.mjs'
 import { formatMutationMissLine, readMutationMisses } from './mutation-miss.mjs'
 
 const ROOT = resolveRepoRoot()
@@ -20,6 +21,8 @@ export const REVIEWER_ONLY_IDS = Object.freeze([
   'exclusions',
   'tests-first',
   'roadmap-follow-ups',
+  // Same row in hosts whose roadmap lives outside the repo.
+  'follow-ups',
   'english',
 ])
 
@@ -259,10 +262,10 @@ export function runQualitySelfCheck(opts = {}) {
 
   let slug = opts.changeSlug
   if (!slug) {
-    const m = /^(?:feat|fix)\/(.+)$/.exec(
-      git(['branch', '--show-current'], root).stdout.trim(),
-    )
-    if (m) slug = m[1]
+    const branch = git(['branch', '--show-current'], root).stdout.trim()
+    slug =
+      taskForBranch(root, branch)?.slug ??
+      /^(?:feat|fix)\/(.+)$/.exec(branch)?.[1]
   }
   const plan = checkPlanSize({ root, changeSlug: slug })
   const size = computeDiffSize({

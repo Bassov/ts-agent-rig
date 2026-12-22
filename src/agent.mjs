@@ -19,6 +19,7 @@ import {
 import {
   archiveOpenSpecChange,
   ensureOpenSpecChange,
+  isChangeStub,
   loadNativeArtifactInstructions,
   openSpecChangeStatus,
 } from "./openspec-native.mjs";
@@ -30,6 +31,20 @@ import {
 } from "./mutation-miss.mjs";
 import { checkTasksEvidence } from "./quality-self-check.mjs";
 import { runCiWait } from "./ci-wait.mjs";
+import { findRoadmapItemPath } from "./e2e-burn-in-count.mjs";
+import { parseItemFile } from "./roadmap.mjs";
+import { parseManualScenarios } from "./manual-qa-scenarios.mjs";
+import {
+  assertTaskReady,
+  extractDoneWhen,
+  publicText,
+  readTaskFile,
+  requireTaskSource,
+  TASK_FILE_REL,
+  TaskFileError,
+  taskOwnsBranch,
+  withTaskSection,
+} from "./task-file.mjs";
 
 const nodeRequire = createRequire(import.meta.url);
 
@@ -103,6 +118,13 @@ Lite track (≤10):
 2. Roadmap item + PR body are the plan; still run A, B (changed specs), ui-review/smoke when UI, implementation reviewer, roadmap done.
 3. Escalate to normal OpenSpec track if apply grows or touches domain behavior.
 `;
+/** Lite procedure when the task comes from the task file (no roadmap to close). */
+export const LITE_TASK_FILE_PROCEDURE = `\
+Lite track (≤10):
+1. Follow host docs/agent-loop.md "## Must-read" lite routing (no openspec/changes, no planning reviewer, no archive).
+2. The task file (${TASK_FILE_REL}, never committed) + PR body are the plan; still run A, B (changed specs), ui-review/smoke when UI, implementation reviewer, finalize.
+3. Escalate to normal OpenSpec track (set tag: feature in the task file, then pnpm agent instructions proposal) if apply grows or touches domain behavior.
+`;
 
 /** True when body has ## Scope, a checkbox, and - **Done when:**. */
 export function hasPrepConcreteScope(body) {
@@ -130,12 +152,18 @@ export function introducesNewSrcCapability(root, body) {
 export function isPrepFastTrack(item, root) {
   const tag = String(item?.tag ?? "").toLowerCase();
   if (!(tag === "prep" || tag === "contingency")) return false;
-  if (!hasPrepConcreteScope(item?.body)) return false;
+  const concrete =
+    item?.source === "task-file"
+      ? /^## Scope\b/m.test(item.body) &&
+        /^- \[[ xX]\] /m.test(item.body) &&
+        extractDoneWhen(item.body) !== null
+      : hasPrepConcreteScope(item?.body);
+  if (!concrete) return false;
   if (root && introducesNewSrcCapability(root, item?.body)) return false;
   return true;
 }
 
-/** Roadmap Tag: lite — no openspec/changes; item + PR body are the plan. */
+/** Tag: lite — no openspec/changes; the task + PR body are the plan. */
 export function isLiteTrack(item) {
   return String(item?.tag ?? "").toLowerCase() === "lite";
 }
@@ -176,10 +204,10 @@ export function parseArgs(argv) {
 }
 
 const HELP = `usage: pnpm agent <cmd> [--root <repo>] [--json] [--quiet]
-  preflight [--slug S] [--skip a,b] [--verbose]   env + roadmap next (+ branch from origin/main); compact run card (--verbose: full rules/skips/goal)
+  preflight [--slug S] [--skip a,b] [--verbose]   env + task (+ branch from origin/main); compact run card (--verbose: full rules/skips/goal)
   finish --title T [--body-file F] thin push+PR (≤2/branch; no main merge; warn if stamp stale; src/ diff runs stryker:diff, 2-run cap then PR-body warning)
   stamp-green   write .cache/agent-green-tree (stage 11 after integrity+self-check)
-  finalize [slug] [--change S]   stages 10–11: delta-sync check → own tick evidence → archive → roadmap done (item file only) → integrity → self-check → stamp-green; a rerun on the same HEAD skips passed stages; a failure prints one FAIL line with the rerun command
+  finalize [slug] [--change S]   stages 10–11: delta-sync check → own tick evidence → archive → roadmap done (item file only; skipped with a task file) → integrity → self-check → stamp-green; a rerun on the same HEAD skips passed stages; a failure prints one FAIL line with the rerun command
   ci-brief [--pr N] [--watch]   thin CI failure brief (annotations; stage 13)
   ci-wait [--pr N] [--timeout MIN]   wait for PR checks (ignore codecov/patch + skipped; default 45m)
   review-brief [--change S] [--base REF] [--rules-json '[…]'] [--out FILE]   reviewer brief
@@ -189,6 +217,9 @@ const HELP = `usage: pnpm agent <cmd> [--root <repo>] [--json] [--quiet]
   stats <path>   per-round tokens; exit 1 if peak>300K or first input>400K
   archive [--change S]   remove openspec/changes/<slug> (default; git history + specs/ are SoT)
   help
+
+Task: ${TASK_FILE_REL} when it exists (front matter slug/title/tag/branch + Why / Scope / Done when;
+format in the rig README "Task file"), else the in-repo roadmap (docs/roadmap.md).
 
 Requires POSIX shell, Node matching .nvmrc, and pnpm/gh/git on PATH
 (source scripts/agent-env.sh). Prefer --json for machine branching.`;
@@ -1034,11 +1065,27 @@ export function statsExitCode(summary) {
   return 0;
 }
 
+/**
+ * Touch-set paths of design.md: `| \`path\` | why |` rows anywhere, and under
+ * a "Touch-set" heading also `- \`path\`` / `- Files: \`a\`, \`b\`` bullets.
+ */
 export function parseTouchSetPaths(designText) {
   const paths = [];
+  const add = (p) => {
+    if (!p.includes("…") && p !== "File" && !paths.includes(p)) paths.push(p);
+  };
+  let inTouchSet = false;
   for (const line of designText.split("\n")) {
-    const m = /^\|\s*`([^`]+)`\s*\|/.exec(line);
-    if (m && !m[1].includes("…") && m[1] !== "File") paths.push(m[1]);
+    if (/^#{1,6}\s/.test(line)) inTouchSet = /touch-set/i.test(line);
+    const row = /^\|\s*`([^`]+)`\s*\|/.exec(line);
+    if (row) add(row[1]);
+    if (!inTouchSet) continue;
+    const bullet =
+      /^\s*[-*]\s+(?:\*{0,2}Files:?\*{0,2}:?\s*)?(`[^`]+`(?:\s*,\s*`[^`]+`)*)/i.exec(
+        line,
+      );
+    for (const m of bullet?.[1].matchAll(/`([^`]+)`/g) ?? [])
+      if (/^[^\s()]*[./][^\s()]*$/.test(m[1])) add(m[1]);
   }
   return paths;
 }
@@ -1046,6 +1093,47 @@ export function parseTouchSetPaths(designText) {
 export function slugFromBranch(name) {
   const m = /^(?:feat|fix)\/(.+)$/.exec(name);
   return m ? m[1] : name;
+}
+
+/** Run a task-file helper; its errors become CLI errors. */
+function taskCall(fn) {
+  try {
+    return fn();
+  } catch (e) {
+    if (e instanceof TaskFileError) fail(e.message);
+    throw e;
+  }
+}
+
+function assertTaskBranch(task, branch) {
+  if (branch && isFeatureBranch(branch) && !taskOwnsBranch(task, branch))
+    fail(
+      `${TASK_FILE_REL} is task "${task.slug}" but the branch is ${branch}: write the task file for this branch, or switch to the task's branch`,
+    );
+}
+
+/**
+ * Slug and task for a command. An explicit slug wins and needs no task source;
+ * otherwise the task file, else the branch name.
+ * `needsTask`: fail when the host has neither a task file nor a roadmap.
+ * @returns {{ slug: string, task: import('./task-file.mjs').Task | null }}
+ */
+function resolveTask(explicit, deps, { needsTask = true } = {}) {
+  const { root, cwd, env, exec, quiet } = deps;
+  if (explicit) {
+    const task = taskCall(() => readTaskFile(root));
+    return { slug: explicit, task: task?.slug === explicit ? task : null };
+  }
+  const task = taskCall(() =>
+    needsTask ? requireTaskSource(root) : readTaskFile(root),
+  );
+  const br = sh(exec, cwd, env, quiet, "git", ["branch", "--show-current"]);
+  if (task) {
+    if (br.code === 0) assertTaskBranch(task, br.stdout.trim());
+    return { slug: task.slug, task };
+  }
+  mustOk(br, "git branch");
+  return { slug: slugFromBranch(br.stdout.trim()), task: null };
 }
 
 const PUSH_FAIL_FILE = "agent-finish-push-failures.json";
@@ -1190,8 +1278,10 @@ export function buildPrBodyWithMetrics(
   env = process.env,
   exec = defaultExec,
   nowMs = Date.now(),
+  task = null,
 ) {
-  const raw = fs.readFileSync(bodyPath, "utf8");
+  const text = fs.readFileSync(bodyPath, "utf8");
+  const raw = task ? withTaskSection(text, task) : text;
   const startedAtMs = resolveRunStartedMs(root, env, exec);
   const wallTimeSec =
     startedAtMs == null
@@ -1274,14 +1364,19 @@ const FALLBACK_PR_TEMPLATE =
  * OpenSpec from the (archived) change, Manual test scenarios from tasks.md.
  * Metrics is filled afterwards by buildPrBodyWithMetrics.
  */
-export function buildPrefilledBody(root, branch, exec = defaultExec) {
+export function buildPrefilledBody(
+  root,
+  branch,
+  exec = defaultExec,
+  task = null,
+) {
   const tplPath = path.join(root, ".github", "PULL_REQUEST_TEMPLATE.md");
   let body = fs.existsSync(tplPath)
     ? fs.readFileSync(tplPath, "utf8")
     : FALLBACK_PR_TEMPLATE;
   body = body.replace(/<!--[\s\S]*?-->\n?/g, "");
 
-  const slug = slugFromBranch(branch);
+  const slug = task?.slug ?? slugFromBranch(branch);
   const log = exec(
     "git",
     ["log", "--reverse", "--format=%s", "origin/main..HEAD"],
@@ -1317,7 +1412,9 @@ export function buildPrefilledBody(root, branch, exec = defaultExec) {
   const scenarios =
     tasks && fs.existsSync(tasks)
       ? sectionBody(fs.readFileSync(tasks, "utf8"), "Manual test scenarios")
-      : "";
+      : parseManualScenarios(task?.body, { bullets: true })
+          .map((s, i) => `${i + 1}. ${publicText(s)}`)
+          .join("\n");
   body = replaceSection(body, "Manual test scenarios", scenarios || "1. N/A");
   return `${body.replace(/\n{3,}/g, "\n\n").trimEnd()}\n`;
 }
@@ -1531,17 +1628,32 @@ export function resolvePreflightSlug({ slug, linked, currentBranch }) {
 export function cmdPreflight(o, deps) {
   const { root, cwd, env, exec, quiet } = deps;
   const envInfo = assertEnv(exec, root, cwd, env, quiet);
+  const task = taskCall(() => requireTaskSource(root));
+  if (task) {
+    taskCall(() => assertTaskReady(task));
+    if (o.slug && o.slug !== task.slug)
+      fail(
+        `slug mismatch: --slug ${o.slug} vs ${TASK_FILE_REL} slug ${task.slug}`,
+      );
+  }
   const dirty = porcelain(exec, cwd, env, quiet);
-  if (dirty) fail(`working tree not clean:\n${dirty}`);
+  if (dirty) {
+    const cacheHint =
+      task && /^\?\? \.cache\//m.test(dirty)
+        ? `\n(${TASK_FILE_REL} is never committed: add .cache/ to .gitignore)`
+        : "";
+    fail(`working tree not clean:\n${dirty}${cacheHint}`);
+  }
 
   mustOk(sh(exec, cwd, env, quiet, "git", ["fetch", "origin"]), "git fetch");
   // A linked worktree cannot check out main (held by the primary checkout): branch from origin/main.
   const linked = isLinkedWorktree(exec, cwd, env, quiet);
   const curR = sh(exec, cwd, env, quiet, "git", ["branch", "--show-current"]);
+  const currentBranch = curR.code === 0 ? curR.stdout.trim() : "";
   const resolved = resolvePreflightSlug({
-    slug: o.slug,
+    slug: task?.slug ?? o.slug,
     linked,
-    currentBranch: curR.code === 0 ? curR.stdout : "",
+    currentBranch,
   });
   o = { ...o, slug: resolved.slug ?? undefined };
   const slugMode = Boolean(o.slug);
@@ -1556,16 +1668,25 @@ export function cmdPreflight(o, deps) {
     );
   }
 
-  const skips = collectSkipSlugs(exec, cwd, env, quiet, o.skip);
-  const nextArgs = ["-s", "roadmap", "next", "--json"];
-  if (slugMode) nextArgs.push("--slug", o.slug);
-  else if (skips.length) nextArgs.push("--skip", skips.join(","));
-  const nextR = mustOk(
-    sh(exec, cwd, env, quiet, "pnpm", nextArgs),
-    "roadmap next",
-  );
-  const item = parseRoadmapNext(nextR.stdout);
-  const branch = `${branchPrefixForItem(item)}/${item.slug}`;
+  // The launcher already picked the task: no claimed set, no `roadmap next`.
+  const skips = task ? [] : collectSkipSlugs(exec, cwd, env, quiet, o.skip);
+  let item = task;
+  if (!item) {
+    const nextArgs = ["-s", "roadmap", "next", "--json"];
+    if (slugMode) nextArgs.push("--slug", o.slug);
+    else if (skips.length) nextArgs.push("--skip", skips.join(","));
+    const nextR = mustOk(
+      sh(exec, cwd, env, quiet, "pnpm", nextArgs),
+      "roadmap next",
+    );
+    item = parseRoadmapNext(nextR.stdout);
+  }
+  // A task re-tagged mid-run (fix → lite) keeps the branch it already has.
+  const keepsBranch =
+    task && !task.branch && slugFromFeatFix(currentBranch) === task.slug;
+  const branch = keepsBranch
+    ? currentBranch
+    : (task?.branch ?? `${branchPrefixForItem(item)}/${item.slug}`);
   switchFeatureBranch(exec, cwd, env, quiet, branch, slugMode || linked);
   const stale = refreshStaleFeatureBranch(exec, root, cwd, env, quiet);
   const checklistIds = readReviewChecklistIds(root);
@@ -1574,13 +1695,14 @@ export function cmdPreflight(o, deps) {
   if (!liteTrack) ensureOpenSpecChange(root, item.slug);
 
   const prepFastTrack = isPrepFastTrack(item, root);
+  const liteProcedure = task ? LITE_TASK_FILE_PROCEDURE : LITE_APPLY_PROCEDURE;
   const runCard = liteTrack
     ? {
         change: item.slug,
         ready: [],
         blocked: [],
         artifacts: {},
-        procedure: LITE_APPLY_PROCEDURE,
+        procedure: liteProcedure,
         prepFastTrack: false,
         liteTrack: true,
       }
@@ -1593,7 +1715,7 @@ export function cmdPreflight(o, deps) {
       runCard.ready[0] ??
       null);
   const instructions = liteTrack
-    ? { artifact: "lite", rules: [], template: LITE_APPLY_PROCEDURE }
+    ? { artifact: "lite", rules: [], template: liteProcedure }
     : primaryId
       ? runCard.artifacts[primaryId]
       : loadArtifactInstructions(root, "proposal", item.slug);
@@ -1621,7 +1743,7 @@ export function cmdPreflight(o, deps) {
     checklistIds,
     prepFastTrack,
     liteTrack,
-    item: {
+    item: task ?? {
       slug: item.slug,
       tag: item.tag,
       title: item.title,
@@ -1846,12 +1968,31 @@ export function parseDeltaRequirementNames(text) {
   return { added, modified, removed };
 }
 
+/** Requirement name → its block, whitespace collapsed. */
+function requirementBlocks(text) {
+  const blocks = new Map();
+  let name = null;
+  for (const line of String(text).split("\n")) {
+    const m = /^###\s+Requirement:\s+(.+?)\s*$/.exec(line);
+    if (m) {
+      name = m[1];
+      blocks.set(name, "");
+    } else if (/^#{1,3}\s/.test(line)) name = null;
+    else if (name) blocks.set(name, `${blocks.get(name)} ${line}`);
+  }
+  for (const [k, v] of blocks) blocks.set(k, v.replace(/\s+/g, " ").trim());
+  return blocks;
+}
+
 /**
  * Delta-spec sync check (archive precondition): each capability under
  * openspec/changes/<slug>/specs/ must already be merged into openspec/specs/.
  * No change dir / .skip-specs / empty specs → ok ("No delta specs").
+ * `branchFiles` (paths the branch changed, null = unknown): a requirement that
+ * is in the main spec under the same name but with another text, in a file the
+ * branch never touched, was not synced either.
  */
-export function assertDeltaSpecsSynced(root, slug) {
+export function assertDeltaSpecsSynced(root, slug, branchFiles = null) {
   const changeDir = path.join(root, "openspec", "changes", slug);
   if (!fs.existsSync(changeDir)) {
     return { ok: true, note: `no change dir for ${slug}` };
@@ -1882,15 +2023,24 @@ export function assertDeltaSpecsSynced(root, slug) {
     }
     const main = fs.readFileSync(mainPath, "utf8");
     const { added, modified, removed } = parseDeltaRequirementNames(delta);
+    const mainBlocks = requirementBlocks(main);
+    const deltaBlocks = requirementBlocks(delta);
+    const untouched =
+      branchFiles !== null &&
+      !branchFiles.includes(`openspec/specs/${cap}/spec.md`);
     for (const name of [...added, ...modified]) {
-      if (!main.includes(`### Requirement: ${name}`)) {
+      if (!mainBlocks.has(name)) {
         problems.push(
           `openspec/specs/${cap}/spec.md missing Requirement: ${name}`,
+        );
+      } else if (untouched && mainBlocks.get(name) !== deltaBlocks.get(name)) {
+        problems.push(
+          `openspec/specs/${cap}/spec.md still has the old text of Requirement: ${name}`,
         );
       }
     }
     for (const name of removed) {
-      if (main.includes(`### Requirement: ${name}`)) {
+      if (mainBlocks.has(name)) {
         problems.push(
           `openspec/specs/${cap}/spec.md still has removed Requirement: ${name}`,
         );
@@ -1906,21 +2056,44 @@ export function assertDeltaSpecsSynced(root, slug) {
   return { ok: true, note: `synced ${caps.length} capability delta(s)` };
 }
 
-function resolveFinalizeSlug(o, deps) {
-  const { cwd, env, exec, quiet } = deps;
-  let slug = o._[1] || o.change;
-  if (!slug) {
-    const br = mustOk(
-      sh(exec, cwd, env, quiet, "git", ["branch", "--show-current"]),
-      "git branch",
+function resolveFinalizeTask(o, deps) {
+  const { root, cwd, env, exec, quiet } = deps;
+  const explicit = o._[1] || o.change;
+  const task = taskCall(() => requireTaskSource(root));
+  if (task && explicit && explicit !== task.slug)
+    fail(
+      `slug mismatch: ${explicit} vs ${TASK_FILE_REL} slug ${task.slug}`,
     );
-    slug = slugFromBranch(br.stdout.trim());
+  if (task) {
+    const br = sh(exec, cwd, env, quiet, "git", ["branch", "--show-current"]);
+    if (br.code === 0) assertTaskBranch(task, br.stdout.trim());
   }
+  const slug = task?.slug ?? resolveTask(explicit, deps).slug;
   if (!slug) fail("usage: pnpm agent finalize <slug> [--change S]");
   if (o._[1] && o.change && o._[1] !== o.change) {
     fail(`slug mismatch: positional ${o._[1]} vs --change ${o.change}`);
   }
-  return slug;
+  return { slug, task };
+}
+
+/**
+ * A task re-tagged to lite after preflight still has the untracked change stub
+ * preflight wrote; it would only fail the clean-tree check. Tracked files and
+ * a change with any content stay.
+ */
+function dropLiteChangeStub(slug, task, deps) {
+  const { root, cwd, env, exec, quiet } = deps;
+  if (!isChangeStub(root, slug)) return false;
+  const itemPath = task ? null : findRoadmapItemPath(root, slug);
+  const tag =
+    task?.tag ??
+    (itemPath ? parseItemFile(fs.readFileSync(itemPath, "utf8")).tag : null);
+  if (!isLiteTrack({ tag })) return false;
+  const rel = `openspec/changes/${slug}`;
+  const tracked = sh(exec, cwd, env, quiet, "git", ["ls-files", "--", rel]);
+  if (tracked.code !== 0 || tracked.stdout.trim()) return false;
+  archiveOpenSpecChange(root, slug);
+  return true;
 }
 
 /** Finalize check stages after the archive commit, in order (host scripts). */
@@ -2058,16 +2231,18 @@ export function finalizeHint(stage, summary, slug, timedOut = false) {
 }
 
 /**
- * Collapse stages 10–11: delta-sync check → archive → roadmap done+sync →
- * commit if needed → check:integrity → quality:self-check → stamp-green.
+ * Collapse stages 10–11: delta-sync check → archive → roadmap done (only
+ * without a task file: the factory closes its own task) → commit if needed → check:integrity → quality:self-check → stamp-green.
  * Prints only failures + one OK line (see fmtFinalize).
  */
 export function cmdFinalize(o, deps) {
   const { root, cwd, env, exec, quiet } = deps;
   assertEnv(exec, root, cwd, env, quiet);
-  const slug = resolveFinalizeSlug(o, deps);
+  const { slug, task } = resolveFinalizeTask(o, deps);
 
-  const dirty0 = porcelain(exec, cwd, env, quiet);
+  let dirty0 = porcelain(exec, cwd, env, quiet);
+  if (dirty0 && dropLiteChangeStub(slug, task, deps))
+    dirty0 = porcelain(exec, cwd, env, quiet);
   if (dirty0) {
     const paths = dirty0.split("\n").map((l) => l.trim().slice(2).trim());
     fail(
@@ -2076,7 +2251,18 @@ export function cmdFinalize(o, deps) {
     );
   }
 
-  const sync = assertDeltaSpecsSynced(root, slug);
+  const specDiff = sh(exec, cwd, env, quiet, "git", [
+    "diff",
+    "--name-only",
+    "origin/main...HEAD",
+    "--",
+    "openspec/specs",
+  ]);
+  const sync = assertDeltaSpecsSynced(
+    root,
+    slug,
+    specDiff.code === 0 ? specDiff.stdout.split("\n").map((l) => l.trim()) : null,
+  );
 
   // The change dir is deleted by archive below, so its tick evidence is
   // checked here; quality:self-check then only sees change dirs this branch
@@ -2098,23 +2284,25 @@ export function cmdFinalize(o, deps) {
 
   const archived = archiveOpenSpecChange(root, slug);
 
-  const doneR = sh(exec, cwd, env, quiet, "pnpm", [
-    "-s",
-    "roadmap",
-    "done",
-    slug,
-  ]);
-  if (doneR.code !== 0) {
-    const msg = tailOutput(doneR.stdout, doneR.stderr);
-    if (!/already done/i.test(msg)) {
-      return {
-        ok: false,
-        slug,
-        stage: "roadmap-done",
-        sync,
-        archived,
-        summary: msg,
-      };
+  if (!task) {
+    const doneR = sh(exec, cwd, env, quiet, "pnpm", [
+      "-s",
+      "roadmap",
+      "done",
+      slug,
+    ]);
+    if (doneR.code !== 0) {
+      const msg = tailOutput(doneR.stdout, doneR.stderr);
+      if (!/already done/i.test(msg)) {
+        return {
+          ok: false,
+          slug,
+          stage: "roadmap-done",
+          sync,
+          archived,
+          summary: msg,
+        };
+      }
     }
   }
   // No `roadmap sync` here: ticking the docs/roadmap.md index in every PR made
@@ -2129,8 +2317,7 @@ export function cmdFinalize(o, deps) {
         "-A",
         "--",
         "openspec",
-        "docs/roadmap.md",
-        "docs/roadmap",
+        ...(task ? [] : ["docs/roadmap.md", "docs/roadmap"]),
       ]),
       "git add archive/roadmap",
     );
@@ -2144,8 +2331,7 @@ export function cmdFinalize(o, deps) {
           ? pathPart.split(" -> ").at(-1)
           : pathPart;
         if (p === "openspec" || p.startsWith("openspec/")) return false;
-        if (p === "docs/roadmap.md" || p.startsWith("docs/roadmap"))
-          return false;
+        if (!task && p.startsWith("docs/roadmap")) return false;
         return true;
       });
     if (unexpected.length) {
@@ -2161,7 +2347,9 @@ export function cmdFinalize(o, deps) {
     const commitR = sh(exec, cwd, env, quiet, "git", [
       "commit",
       "-m",
-      `chore(${slug}): archive + roadmap done`,
+      task
+        ? `chore(${slug}): archive openspec change`
+        : `chore(${slug}): archive + roadmap done`,
     ]);
     if (commitR.code !== 0) {
       return {
@@ -2380,7 +2568,12 @@ export function cmdFinish(o, deps) {
   const dirty = porcelain(exec, cwd, env, quiet);
   if (dirty) fail(`working tree not clean (commit first):\n${dirty}`, 1);
 
+  const task = taskCall(() => requireTaskSource(root));
   const { branch, ahead } = assertFinishBranch(exec, cwd, env, quiet);
+  if (task) {
+    assertTaskBranch(task, branch);
+    taskCall(() => assertTaskReady(task));
+  }
 
   const fails = readPushFailures(root, exec);
   const prior = Number(fails[branch] ?? 0);
@@ -2503,9 +2696,16 @@ export function cmdFinish(o, deps) {
     } else {
       bodyPath = resolveGitRelPath(root, PR_BODY_PREFILL_FILE, exec);
       fs.mkdirSync(path.dirname(bodyPath), { recursive: true });
-      fs.writeFileSync(bodyPath, buildPrefilledBody(root, branch, exec));
+      fs.writeFileSync(bodyPath, buildPrefilledBody(root, branch, exec, task));
     }
-    metrics = buildPrBodyWithMetrics(bodyPath, root, env, exec);
+    metrics = buildPrBodyWithMetrics(
+      bodyPath,
+      root,
+      env,
+      exec,
+      Date.now(),
+      task,
+    );
     const createdPr = mustOk(
       sh(exec, cwd, env, quiet, "gh", [
         "pr",
@@ -2522,7 +2722,10 @@ export function cmdFinish(o, deps) {
     clearRunStarted(root, exec);
   }
 
-  if (stryker.status === "warn" && prUrl) {
+  // An existing PR (opened by hand or before the task file) gets the task too.
+  let bodyNote = "";
+  const addTask = Boolean(task) && !created;
+  if ((stryker.status === "warn" || addTask) && prUrl) {
     const ref = prNumber ? String(prNumber) : prUrl;
     const cur = sh(exec, cwd, env, quiet, "gh", [
       "pr",
@@ -2533,18 +2736,28 @@ export function cmdFinish(o, deps) {
       "-q",
       ".body",
     ]);
-    const line = strykerWarningLine(stryker.attempts);
+    const before = cur.stdout.replaceAll("\r\n", "\n").replace(/\s+$/, "");
+    let next = addTask ? withTaskSection(before, task) : before;
     if (
-      cur.code === 0 &&
-      !cur.stdout.includes("stryker: deferred to C-session")
-    ) {
-      const wp = resolveGitRelPath(root, "agent-finish-stryker-body.md", exec);
+      stryker.status === "warn" &&
+      !before.includes("stryker: deferred to C-session")
+    )
+      next = `${next}\n\n${strykerWarningLine(stryker.attempts)}\n${stryker.detail}`;
+    if (cur.code !== 0) {
+      if (addTask) bodyNote = "; warning: PR body not read, task section not checked";
+    } else if (next !== before) {
+      const wp = resolveGitRelPath(root, "agent-finish-pr-body.md", exec);
       fs.mkdirSync(path.dirname(wp), { recursive: true });
-      fs.writeFileSync(
+      fs.writeFileSync(wp, `${next}\n`);
+      const edit = sh(exec, cwd, env, quiet, "gh", [
+        "pr",
+        "edit",
+        ref,
+        "--body-file",
         wp,
-        `${cur.stdout.replace(/\s+$/, "")}\n\n${line}\n${stryker.detail}\n`,
-      );
-      sh(exec, cwd, env, quiet, "gh", ["pr", "edit", ref, "--body-file", wp]);
+      ]);
+      if (addTask && edit.code !== 0)
+        bodyNote = "; warning: task section not added (gh pr edit failed)";
     }
   }
 
@@ -2563,20 +2776,13 @@ export function cmdFinish(o, deps) {
       : null,
     summary: created
       ? `${stampNote}PR created: ${prUrl}`
-      : `${stampNote}PR updated (existing): ${prUrl}`,
+      : `${stampNote}PR updated (existing): ${prUrl}${bodyNote}`,
   };
 }
 
 export function cmdReviewBrief(o, deps) {
   const { root, cwd, env, exec, quiet } = deps;
-  let slug = o.change;
-  if (!slug) {
-    const br = mustOk(
-      sh(exec, cwd, env, quiet, "git", ["branch", "--show-current"]),
-      "git branch",
-    );
-    slug = slugFromBranch(br.stdout.trim());
-  }
+  const { slug, task } = resolveTask(o.change, deps);
   const changePath = path.join("openspec", "changes", slug);
   let rules = [];
   if (o["rules-json"]) {
@@ -2591,6 +2797,9 @@ export function cmdReviewBrief(o, deps) {
   let touchNote = null;
   if (fs.existsSync(designAbs)) {
     touchPaths = parseTouchSetPaths(fs.readFileSync(designAbs, "utf8"));
+    if (!touchPaths.length)
+      touchNote =
+        "design.md lists no touch-set paths (| `path` | why | rows); treating all paths as outside touch-set";
   } else {
     touchNote = "design.md missing; treating all paths as outside touch-set";
   }
@@ -2702,6 +2911,16 @@ export function cmdReviewBrief(o, deps) {
   const checklistIds = readReviewChecklistIds(root);
   const brief = {
     slug,
+    ...(task
+      ? {
+          task: {
+            file: task.file,
+            title: task.title,
+            tag: task.tag,
+            doneWhen: task.doneWhen,
+          },
+        }
+      : {}),
     changePath,
     rules,
     rulesNote: rules.length
@@ -2734,28 +2953,14 @@ export function cmdInstructions(o, deps) {
   const { root, cwd, env, exec, quiet } = deps;
   const artifact = o._[1];
   if (!artifact) fail("usage: pnpm agent instructions <artifact> [--change S]");
-  let change = o.change;
-  if (!change) {
-    const br = mustOk(
-      sh(exec, cwd, env, quiet, "git", ["branch", "--show-current"]),
-      "git branch",
-    );
-    change = slugFromBranch(br.stdout.trim());
-  }
+  const { slug: change } = resolveTask(o.change, deps);
   const instructions = loadArtifactInstructions(root, artifact, change);
   return { ok: true, change, artifact, ...instructions };
 }
 
 export function cmdArchive(o, deps) {
   const { root, cwd, env, exec, quiet } = deps;
-  let slug = o.change;
-  if (!slug) {
-    const br = mustOk(
-      sh(exec, cwd, env, quiet, "git", ["branch", "--show-current"]),
-      "git branch",
-    );
-    slug = slugFromBranch(br.stdout.trim());
-  }
+  const { slug } = resolveTask(o.change, deps, { needsTask: false });
   if (!slug) fail("usage: pnpm agent archive [--change S]");
   const result = archiveOpenSpecChange(root, slug);
   return {
@@ -2785,14 +2990,7 @@ export function cmdStats(o, deps) {
 
 export function cmdSize(o, deps) {
   const { root, cwd, env, exec, quiet } = deps;
-  let slug = o.change;
-  if (!slug) {
-    const br = mustOk(
-      sh(exec, cwd, env, quiet, "git", ["branch", "--show-current"]),
-      "git branch",
-    );
-    slug = slugFromBranch(br.stdout.trim());
-  }
+  const { slug } = resolveTask(o.change, deps, { needsTask: false });
   if (o.plan) {
     const plan = checkPlanSize({ root, changeSlug: slug });
     return {
@@ -2826,18 +3024,7 @@ export function cmdSize(o, deps) {
 
 export function cmdManualQa(o, deps) {
   const { root, cwd, env, exec, quiet } = deps;
-  let slug = o.change;
-  if (!slug) {
-    try {
-      const br = mustOk(
-        sh(exec, cwd, env, quiet, "git", ["branch", "--show-current"]),
-        "git branch",
-      );
-      slug = slugFromBranch(br.stdout.trim());
-    } catch {
-      slug = undefined;
-    }
-  }
+  const { slug } = resolveTask(o.change, deps);
   const args = [path.join(root, "scripts", "manual-qa.mjs")];
   if (slug) args.push("--change", slug);
   if (o["base-url"]) args.push("--base-url", o["base-url"]);
@@ -2870,10 +3057,16 @@ function clip(s, max) {
  */
 function fmtPreflight(r, verbose = false) {
   const ruleList = r.instructions.rules;
+  const fromTaskFile = r.item.source === "task-file";
   const goals = Array.isArray(r.item.goal) ? r.item.goal : [r.item.goal];
-  const goalLines = goals.map(
-    (g) => `goal: ${verbose ? g : clip(g, PREFLIGHT_FIELD_MAX)}`,
-  );
+  const roadmapLines = fromTaskFile
+    ? []
+    : [
+        `milestone: ${r.item.milestone}`,
+        ...goals.map(
+          (g) => `goal: ${verbose ? g : clip(g, PREFLIGHT_FIELD_MAX)}`,
+        ),
+      ];
   const skips =
     verbose || r.skips.length === 0
       ? r.skips.join(",")
@@ -2885,9 +3078,8 @@ function fmtPreflight(r, verbose = false) {
     `tag: ${r.item.tag}`,
     `title: ${r.item.title}`,
     `file: ${r.item.file}`,
-    `milestone: ${r.item.milestone}`,
-    ...goalLines,
-    `skips: ${skips}`,
+    ...roadmapLines,
+    ...(fromTaskFile ? [] : [`skips: ${skips}`]),
     `touchSet: ${r.touchSet}`,
     `checklistIds: ${r.checklistIds.join(",")}`,
     `prepFastTrack: ${Boolean(r.prepFastTrack)}`,
@@ -3039,6 +3231,14 @@ function fmtCiWait(r) {
 function fmtBrief(r) {
   return [
     `slug: ${r.slug}`,
+    ...(r.task
+      ? [
+          `task: ${r.task.title} [${r.task.tag}] (scope SoT, read it: ${r.task.file})`,
+          "--- done when ---",
+          String(r.task.doneWhen ?? "(none in the task file)"),
+          "---",
+        ]
+      : []),
     `changePath: ${r.changePath}`,
     `base: ${r.base}`,
     `mergeBase: ${r.mergeBase}`,

@@ -20,6 +20,13 @@ import {
 } from './script-include-ratchet.mjs'
 import { stripGitKeys } from './strip-git-env.mjs'
 import {
+  FLAKY_JOURNAL_PREFIX,
+  filesBesideQuarantine,
+  ghRunVerifier,
+  journaledFlakyAdditions,
+  resolveRepoSlug,
+} from './flaky-journal.mjs'
+import {
   AGENT_RULES_OVER_BUDGET,
   checkAgentRuleBudgetsAbsolute,
   compareAgentRuleBudgets,
@@ -34,6 +41,8 @@ export const OWNER_WAIVABLE_RULE_IDS = Object.freeze([
   'exclude-added',
   'gate-file-gone',
   'temporary-excludes-grew',
+  // Owner decision 2026-12-22: the PR still lists what replaces each spec.
+  'test-file-deleted',
 ])
 
 export const TS_AGENT_RIG_PACKAGE = '@albasov/ts-agent-rig'
@@ -896,7 +905,20 @@ export function compareTemporaryExcludes(base, head, pathLabel, fail) {
   }
 }
 
-export function compareGatesJson(base, head, pathLabel, fail) {
+/**
+ * @param {unknown} base
+ * @param {unknown} head
+ * @param {string} pathLabel
+ * @param {(msg: string) => void} fail
+ * @param {Set<string>} [allowedFlakyAdds] flakySpecs additions waived by the flaky journal
+ */
+export function compareGatesJson(
+  base,
+  head,
+  pathLabel,
+  fail,
+  allowedFlakyAdds = new Set(),
+) {
   for (const row of GATES_NUMERIC) {
     const b = dig(base, row.path)
     const h = dig(head, row.path)
@@ -927,7 +949,7 @@ export function compareGatesJson(base, head, pathLabel, fail) {
   const hList = dig(head, ['e2e', 'flakySpecs'])
   if (Array.isArray(bList) && Array.isArray(hList)) {
     for (const spec of hList) {
-      if (!bList.includes(spec)) {
+      if (!bList.includes(spec) && !allowedFlakyAdds.has(spec)) {
         fail(`${pathLabel} e2e.flakySpecs grew: ${spec}`)
       }
     }
@@ -1301,7 +1323,13 @@ export function listSourcePaths(files) {
  * Compare two file maps (path → utf8 content).
  * @param {Record<string, string>} baseFiles
  * @param {Record<string, string>} headFiles
- * @param {{ prBody?: string, branch?: string }} [opts]
+ * @param {{
+ *   prBody?: string,
+ *   branch?: string,
+ *   repo?: string,
+ *   verifyRun?: import('./flaky-journal.mjs').RunVerifier,
+ *   requireVerified?: boolean,
+ * }} [opts] `repo` (owner/name) + `verifyRun` back `Flaky-journal:` lines
  * @returns {{ ok: boolean, violations: { ruleId: string, message: string }[] }}
  */
 export function compareGateTrees(baseFiles, headFiles, opts = {}) {
@@ -1325,8 +1353,20 @@ export function compareGateTrees(baseFiles, headFiles, opts = {}) {
     if (bRaw !== undefined && hRaw !== undefined) {
       const bGates = JSON.parse(bRaw)
       const hGates = JSON.parse(hRaw)
-      compareGatesJson(bGates, hGates, 'quality/gates.json', (m) =>
-        fail('gates-json-weaker', m),
+      const journal = journaledFlakyAdditions(bGates, hGates, {
+        prBody: opts.prBody ?? '',
+        repo: opts.repo ?? '',
+        ...(opts.verifyRun ? { verifyRun: opts.verifyRun } : {}),
+        requireVerified: Boolean(opts.requireVerified),
+        otherFiles: filesBesideQuarantine(baseFiles, headFiles),
+      })
+      for (const m of journal.problems) fail('gates-json-weaker', m)
+      compareGatesJson(
+        bGates,
+        hGates,
+        'quality/gates.json',
+        (m) => fail('gates-json-weaker', m),
+        journal.allowed,
       )
       compareDiffVsNightly(hGates, 'quality/gates.json', (m) =>
         fail('diff-below-nightly', m),
@@ -1739,7 +1779,18 @@ export function runGateRatchetCli(argv = process.argv.slice(2), opts = {}) {
   const branch = hasBranchFlag
     ? args.branch
     : process.env.PR_POLICY_BRANCH || process.env.GITHUB_HEAD_REF || ''
-  const result = compareGateTrees(baseFiles, headFiles, { prBody, branch })
+  const journaled = prBody.includes(FLAKY_JOURNAL_PREFIX)
+  const result = compareGateTrees(baseFiles, headFiles, {
+    prBody,
+    branch,
+    ...(journaled
+      ? {
+          repo: resolveRepoSlug({ cwd }),
+          verifyRun: ghRunVerifier(),
+          requireVerified: Boolean(process.env.GITHUB_ACTIONS),
+        }
+      : {}),
+  })
   if (result.ok) {
     console.log('Gate ratchet: OK (head not weaker than base)')
     return 0

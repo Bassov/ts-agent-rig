@@ -28,10 +28,67 @@ Polls the PR for the current branch (`gh`) until checks settle (default timeout 
 
 Local `ts-rig-gate patch-coverage` / `check-patch-coverage` always scores against the branch base = merge-base with `origin/main` (same as Codecov). The phase-commit `STRYKER_DIFF_BASE` applies only to `e2e:changed` and `stryker:diff`, not patch coverage.
 
+## Task file
+
+`agent` commands take the task from `.cache/agent/task.md` in the worktree. A
+factory launcher writes it; to work without a factory, write it by hand before
+`agent preflight`:
+
+```md
+---
+slug: tray-remove-timer
+title: Bug: the tray keeps a timer after unmount
+tag: lite
+---
+
+## Why
+
+One or two sentences.
+
+## Scope
+
+- [ ] what to change
+- **Browser check:** what to look at (or `none`)
+
+## Done when
+
+- a check anybody can repeat
+```
+
+- Front matter is `key: value`, one per line, between `---` lines; no quoting
+  needed. `slug` is kebab-case, `title` one line, `tag` one of `prep`,
+  `feature`, `fix`, `lite`, `process`. Other keys are ignored.
+- The branch is `fix/<slug>` for `tag: fix` or a title with the word "bug",
+  else `feat/<slug>`. Optional `branch: feat/<name>` or `fix/<name>` overrides
+  it. A worktree already on `feat|fix/<slug>` keeps its branch.
+- `lite` works without `openspec/changes`; `prep` with a `## Scope` checkbox
+  and Done when gets the prep fast-track; the other tags take the full track.
+- Done when is required, as a `## Done when` section or a
+  `- **Done when:** …` line. `Burn-in: N` on its own line raises the e2e
+  burn-in count.
+- `finish` publishes the title, Done when and the Browser / Perf lines in the PR
+  body. Local absolute paths and well-known token shapes are cut there; that is
+  a safety net, so keep private things out of these fields.
+- Never commit the file: `.cache/` must be in the host's `.gitignore`.
+
+| Command | Task file | No task file, `docs/roadmap.md` exists | Neither |
+| --- | --- | --- | --- |
+| `preflight` | task and branch from the file; no `gh pr list`, no `roadmap next` | `roadmap next` | error |
+| `instructions`, `review-brief`, `manual-qa` | slug from the file; the brief carries title and Done when, manual QA the Browser / Perf lines | slug from the branch, manual QA reads the item file | error, unless `--change` is given |
+| `finalize` | archives the change; no `roadmap done`, stages only `openspec` | also `roadmap done` and `docs/roadmap*` | error |
+| `finish` | puts a `## Task` block (name, Done when, `Burn-in:`) at the top of the PR body, also on an existing PR | body as given | error |
+
+A task file for another branch is an error, not a guess. The file wins when the
+roadmap is still in the repo. The ratchet keeps comparing roadmap item texts
+between base and head in hosts that have them; without item files nothing in
+the repo guards Done when, so the task's owner (factory, reviewer) must.
+A host that deletes `docs/roadmap*` also drops the `roadmap` row from
+`checks` in `quality/gates.json`.
+
 ## `agent finalize`
 
 Stages: dirty-tree check → delta-spec sync check → the item's own tick
-evidence → archive → `roadmap done` → commit → `check:integrity` →
+evidence → archive → `roadmap done` (not with a task file) → commit → `check:integrity` →
 `quality:self-check` → green-tree stamp.
 
 - **Resumable:** passed check stages are cached in the git dir
@@ -43,12 +100,41 @@ evidence → archive → `roadmap done` → commit → `check:integrity` →
   the failing rows only and `stages:` with per-stage time / `cached` / `timeout`.
 - **Bounded:** each check stage is capped at 10 min
   (`AGENT_FINALIZE_STAGE_TIMEOUT_MS`). A hung stage fails as `timeout`.
+- **Delta-spec sync:** the archive refuses an ADDED / MODIFIED requirement that
+  is missing from `openspec/specs/<cap>/spec.md`, or that has another text there
+  while the branch never touched that file.
+- **Re-tagged to lite:** the empty untracked change stub `preflight` wrote for
+  the old tag is removed, not reported as a dirty tree.
 - **Scoped self-check:** `evidence` reads the item's change plus the change
   dirs the branch diff touches, never leftovers on main. `disables` counts
   NoCoverage mutants in changed files only, as `file:line mutator`.
 - Check stages get `GATE_RATCHET_BASE` = `merge-base HEAD origin/main` and
   `PR_POLICY_BRANCH` = the current branch, the same as the pre-push hook.
   Explicit env values win.
+
+## Gate-ratchet waivers (`ts-rig-gate pr-policy`)
+
+- **Owner approval:** a PR-body line `Owner-approved scope change: <reason>`
+  waives `gates-json-weaker`, `stryker-weaker`, `item-criteria-loosened`,
+  `include-removed`, `exclude-added`, `gate-file-gone`,
+  `temporary-excludes-grew` and `test-file-deleted`. Nothing else is waived:
+  added skips, retries or suppressions still fail. A PR that deletes specs must
+  also list what replaces each of them; the reviewer checks that list, not the
+  ratchet.
+- **A renamed or moved test counts as deleted** and needs the Owner line: the
+  ratchet cannot tell whether the runner's config still picks the new path up
+  (`src/a.test.mjs` next to a `*.test.ts` include never runs).
+- **Flaky journal:** a PR may add specs to `quality/gates.json`
+  `e2e.flakySpecs` when the body has one line per added spec,
+  `Flaky-journal: <spec> https://github.com/<owner>/<repo>/actions/runs/<id>`,
+  and the PR changes nothing else (`.md` files under `docs/` and `openspec/`
+  aside). The run must be the repo's own `main` run (push, schedule or
+  dispatch) of the last 7 days, and the log of one of its failed jobs, in any
+  attempt, must list that spec as failed. CI refuses a run or log it cannot
+  read; a local run without `gh` accepts the URL form and leaves the proof to CI.
+- **Caller permissions:** a workflow that calls the reusable `pr-policy.yml`
+  must grant `actions: read` next to `contents: read` (since v0.2.26); without
+  it GitHub does not start the workflow and the required check never reports.
 
 ## Programmatic
 

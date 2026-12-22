@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { readTaskFile } from './task-file.mjs'
 import {
   MANUAL_QA_CPU_THROTTLE,
   parseManualScenarios,
@@ -15,6 +16,28 @@ export { MANUAL_QA_CPU_THROTTLE, parseManualScenarios }
 
 const nodeRequire = createRequire(import.meta.url)
 const ROOT = resolveRepoRoot()
+
+/**
+ * Scenarios of the task: its text (the task file, else the in-repo roadmap
+ * item) plus the change's tasks.md.
+ * @param {string} root
+ * @param {string | undefined} slug default: the task file's slug
+ * @returns {string[]}
+ */
+export function loadScenarios(root, slug) {
+  const task = readTaskFile(root)
+  const id = slug ?? task?.slug
+  if (!task) return parseManualScenarios(loadScenarioSources(root, id))
+  const tasks = path.join(root, 'openspec', 'changes', id, 'tasks.md')
+  return [
+    ...(id === task.slug
+      ? parseManualScenarios(task.body, { bullets: true })
+      : []),
+    ...(fs.existsSync(tasks)
+      ? parseManualScenarios(fs.readFileSync(tasks, 'utf8'))
+      : []),
+  ]
+}
 
 export function loadScenarioSources(root, slug) {
   /** @type {string[]} */
@@ -37,7 +60,7 @@ export function loadScenarioSources(root, slug) {
 export async function runManualQa(opts = {}) {
   const root = /** @type {string} */ (opts.root ?? ROOT)
   const slug = /** @type {string | undefined} */ (opts.slug)
-  const fromMd = parseManualScenarios(loadScenarioSources(root, slug))
+  const fromMd = loadScenarios(root, slug)
   const scenarios = /** @type {string[] | undefined} */ (opts.scenarios)?.length
     ? /** @type {string[]} */ (opts.scenarios)
     : fromMd.length

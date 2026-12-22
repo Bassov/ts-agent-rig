@@ -25,6 +25,8 @@ function finalizeRoot() {
   tmpDirs.push(d);
   fs.writeFileSync(path.join(d, ".nvmrc"), "22\n");
   fs.mkdirSync(path.join(d, "openspec", "changes"), { recursive: true });
+  fs.mkdirSync(path.join(d, "docs"), { recursive: true });
+  fs.writeFileSync(path.join(d, "docs", "roadmap.md"), "# Roadmap\n");
   fs.mkdirSync(path.join(d, ".git"), { recursive: true });
   return d;
 }
