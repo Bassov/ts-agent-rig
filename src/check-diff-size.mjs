@@ -168,11 +168,18 @@ export function computeDiffSize(opts = {}) {
     overWarn,
     warnOnly,
     reason: overMax
-      ? `diff size ${lines} > prefer ≤${max} (split with pnpm roadmap add --after)`
+      ? `diff size ${lines} > prefer ≤${max} (${splitHint(root)})`
       : overWarn
         ? `diff size ${lines} > target ≤${warnAt}`
         : null,
   }
+}
+
+/** How to split an oversized change on this host. */
+function splitHint(root) {
+  return fs.existsSync(path.join(root, 'docs', 'roadmap.md'))
+    ? 'split with pnpm roadmap add --after'
+    : 'split: name the follow-up task in the PR body'
 }
 
 export function parsePlanSizeEstimate(text) {
@@ -239,7 +246,7 @@ export function checkPlanSize(opts = {}) {
     overMax,
     overWarn,
     reason: overMax
-      ? `plan size ${total} > prefer ≤${max} (pnpm roadmap add --after)`
+      ? `plan size ${total} > prefer ≤${max} (${splitHint(root)})`
       : overWarn
         ? `plan size ${total} > target ≤${warnAt}`
         : null,
@@ -255,7 +262,7 @@ export function runDiffSizeCheck(opts = {}) {
   }
   if (result.overMax) {
     write(
-      `diff-size: warn — ${result.lines} lines (prefer ≤${result.max}; target ≤${result.warnAt}; split with pnpm roadmap add --after)\n`,
+      `diff-size: warn — ${result.lines} lines (prefer ≤${result.max}; target ≤${result.warnAt}; ${splitHint(/** @type {string} */ (opts.root ?? ROOT))})\n`,
     )
   } else if (result.overWarn) {
     write(

@@ -2,6 +2,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadGates } from './load-gates.mjs'
+import { taskForBranch } from './task-file.mjs'
 
 const BURN_IN_RE = /^Burn-in:\s*(\d+)\s*$/m
 const BRANCH_SLUG_RE = /^(?:feat|fix)\/([a-z0-9]+(?:-[a-z0-9]+)*)$/
@@ -41,6 +42,21 @@ export function findRoadmapItemPath(root, slug) {
 }
 
 /**
+ * PR body from the Actions event payload. In CI there is no task file:
+ * `agent finish` copies its `Burn-in: N` line into the PR body.
+ * @param {NodeJS.ProcessEnv} env
+ */
+export function prBodyFromEvent(env) {
+  if (!env.GITHUB_EVENT_PATH) return ''
+  try {
+    const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8'))
+    return String(event?.pull_request?.body ?? '')
+  } catch {
+    return ''
+  }
+}
+
+/**
  * @param {{
  *   env?: NodeJS.ProcessEnv,
  *   branch?: string | null,
@@ -74,14 +90,16 @@ export function resolveBurnInCount(opts = {}) {
   const slug = slugFromBranch(branch)
   if (!slug) return base
 
-  const itemPath = findItemPath(root, slug)
-  if (!itemPath) return base
-
-  let text = ''
-  try {
-    text = readItemFile(itemPath)
-  } catch {
-    return base
+  let text = taskForBranch(root, branch)?.body
+  if (text === undefined) {
+    const itemPath = findItemPath(root, slug)
+    if (itemPath) {
+      try {
+        text = readItemFile(itemPath)
+      } catch {
+        return base
+      }
+    } else text = prBodyFromEvent(env)
   }
 
   const declared = parseBurnInLine(text)

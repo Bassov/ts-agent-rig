@@ -5,6 +5,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { parse as parseYaml } from 'yaml'
+import { hasTaskFile, TASK_FILE_REL } from './task-file.mjs'
 
 export const OPENSPEC_ARTIFACT_IDS = Object.freeze([
   'proposal',
@@ -53,6 +54,12 @@ The system SHALL …
 - **THEN** …
 `,
 })
+
+/** Proposal template when the task comes from the task file (never committed). */
+export const TASK_FILE_PROPOSAL_TEMPLATE = ARTIFACT_TEMPLATES.proposal.replace(
+  /^Roadmap: .*$/m,
+  `Task: <slug> — <title> (scope / Done when / Browser / Perf SoT: \`${TASK_FILE_REL}\`; name and Done when go to the PR body).`,
+)
 
 /**
  * @param {string} root
@@ -200,7 +207,9 @@ function outputPathFor(id) {
 export function loadNativeArtifactInstructions(root, artifactId) {
   const config = loadOpenSpecConfig(root)
   const template =
-    artifactId in ARTIFACT_TEMPLATES
+    artifactId === 'proposal' && hasTaskFile(root)
+      ? TASK_FILE_PROPOSAL_TEMPLATE
+      : artifactId in ARTIFACT_TEMPLATES
       ? ARTIFACT_TEMPLATES[
           /** @type {keyof typeof ARTIFACT_TEMPLATES} */ (artifactId)
         ]

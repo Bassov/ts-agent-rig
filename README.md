@@ -28,10 +28,64 @@ Polls the PR for the current branch (`gh`) until checks settle (default timeout 
 
 Local `ts-rig-gate patch-coverage` / `check-patch-coverage` always scores against the branch base = merge-base with `origin/main` (same as Codecov). The phase-commit `STRYKER_DIFF_BASE` applies only to `e2e:changed` and `stryker:diff`, not patch coverage.
 
+## Task file
+
+`agent` commands take the task from `.cache/agent/task.md` in the worktree. A
+factory launcher writes it; to work without a factory, write it by hand before
+`agent preflight`:
+
+```md
+---
+slug: tray-remove-timer
+title: Bug: the tray keeps a timer after unmount
+tag: lite
+---
+
+## Why
+
+One or two sentences.
+
+## Scope
+
+- [ ] what to change
+- **Browser check:** what to look at (or `none`)
+
+## Done when
+
+- a check anybody can repeat
+```
+
+- Front matter is `key: value`, one per line, between `---` lines; no quoting
+  needed. `slug` is kebab-case, `title` one line, `tag` one of `prep`,
+  `feature`, `fix`, `lite`, `process`. Other keys are ignored.
+- The branch is `fix/<slug>` for `tag: fix` or a title with the word "bug",
+  else `feat/<slug>`. Optional `branch: feat/<name>` or `fix/<name>` overrides
+  it. A worktree already on `feat|fix/<slug>` keeps its branch.
+- `lite` works without `openspec/changes`; `prep` with a `## Scope` checkbox
+  and Done when gets the prep fast-track; the other tags take the full track.
+- Done when is required, as a `## Done when` section or a
+  `- **Done when:** …` line. `Burn-in: N` on its own line raises the e2e
+  burn-in count.
+- Never commit the file: `.cache/` must be in the host's `.gitignore`.
+
+| Command | Task file | No task file, `docs/roadmap.md` exists | Neither |
+| --- | --- | --- | --- |
+| `preflight` | task and branch from the file; no `gh pr list`, no `roadmap next` | `roadmap next` | error |
+| `instructions`, `review-brief`, `manual-qa` | slug from the file; the brief carries title and Done when, manual QA the Browser / Perf lines | slug from the branch, manual QA reads the item file | error, unless `--change` is given |
+| `finalize` | archives the change; no `roadmap done`, stages only `openspec` | also `roadmap done` and `docs/roadmap*` | error |
+| `finish` | puts a `## Task` block (name, Done when, `Burn-in:`) at the top of the PR body, also on an existing PR | body as given | error |
+
+A task file for another branch is an error, not a guess. The file wins when the
+roadmap is still in the repo. The ratchet keeps comparing roadmap item texts
+between base and head in hosts that have them; without item files nothing in
+the repo guards Done when, so the task's owner (factory, reviewer) must.
+A host that deletes `docs/roadmap*` also drops the `roadmap` row from
+`checks` in `quality/gates.json`.
+
 ## `agent finalize`
 
 Stages: dirty-tree check → delta-spec sync check → the item's own tick
-evidence → archive → `roadmap done` → commit → `check:integrity` →
+evidence → archive → `roadmap done` (not with a task file) → commit → `check:integrity` →
 `quality:self-check` → green-tree stamp.
 
 - **Resumable:** passed check stages are cached in the git dir
