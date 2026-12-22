@@ -1329,7 +1329,10 @@ export function listSourcePaths(files) {
  *   repo?: string,
  *   verifyRun?: import('./flaky-journal.mjs').RunVerifier,
  *   requireVerified?: boolean,
- * }} [opts] `repo` (owner/name) + `verifyRun` back `Flaky-journal:` lines
+ *   baseEntries?: Record<string, string>,
+ *   headEntries?: Record<string, string>,
+ * }} [opts] `repo` (owner/name) + `verifyRun` back `Flaky-journal:` lines;
+ *   the entries (`listTree`) show what text does not: mode, type, exact bytes
  * @returns {{ ok: boolean, violations: { ruleId: string, message: string }[] }}
  */
 export function compareGateTrees(baseFiles, headFiles, opts = {}) {
@@ -1346,6 +1349,13 @@ export function compareGateTrees(baseFiles, headFiles, opts = {}) {
       fail('gate-file-gone', `${MSGS.gateFileMissingPrefix}${gf}`)
     }
   }
+  // Tools read a symlink's target, this check would read the link's own text.
+  for (const gf of [...GATE_FILES, 'e2e/flaky.json']) {
+    const entry = opts.headEntries?.[gf]
+    if (entry !== undefined && !entry.startsWith('100')) {
+      fail('gate-file-gone', `gate file is not a regular file on head: ${gf}`)
+    }
+  }
 
   try {
     const bRaw = getFile(baseFiles, 'quality/gates.json')
@@ -1358,7 +1368,7 @@ export function compareGateTrees(baseFiles, headFiles, opts = {}) {
         repo: opts.repo ?? '',
         ...(opts.verifyRun ? { verifyRun: opts.verifyRun } : {}),
         requireVerified: Boolean(opts.requireVerified),
-        otherFiles: filesBesideQuarantine(baseFiles, headFiles),
+        otherFiles: filesBesideQuarantine(baseFiles, headFiles, opts),
       })
       for (const m of journal.problems) fail('gates-json-weaker', m)
       compareGatesJson(
@@ -1583,40 +1593,64 @@ export function readTreeFromDir(root) {
 }
 
 /**
+ * Every entry of a tree as `<mode> <type> <oid>` by path. `-z`: git quotes other
+ * than plain ASCII names, and a quoted name is found nowhere.
+ * @param {string} cwd
+ * @param {string} ref
+ * @returns {Record<string, string>}
+ */
+export function listTree(cwd, ref) {
+  const ls = spawnSync('git', ['ls-tree', '-r', '-z', ref], {
+    cwd,
+    encoding: 'utf8',
+    env: stripGitKeys({ ...process.env }),
+    maxBuffer: 256 * 1024 * 1024,
+  })
+  if (ls.status !== 0) {
+    throw new Error(`git ls-tree failed for ${ref}: ${ls.stderr || ls.stdout}`)
+  }
+  /** @type {Record<string, string>} */
+  const entries = Object.create(null)
+  for (const line of ls.stdout.split('\0')) {
+    const tab = line.indexOf('\t')
+    if (tab > 0) entries[line.slice(tab + 1)] = line.slice(0, tab)
+  }
+  return entries
+}
+
+/**
+ * Contents by path; a submodule stands as its entry. One `git cat-file --batch`
+ * per chunk: a `git show` per file took 95 s on a 5,900-file host, in every
+ * pre-push and CI run.
  * @param {string} cwd
  * @param {string} ref
  * @param {string[]} [paths]
+ * @param {Record<string, string>} [entries] `listTree` of the same ref
  * @returns {Record<string, string>}
  */
-export function readTreeFromGitRef(cwd, ref, paths) {
-  const env = stripGitKeys({ ...process.env })
+export function readTreeFromGitRef(
+  cwd,
+  ref,
+  paths,
+  entries = listTree(cwd, ref),
+) {
   /** @type {Record<string, string>} */
   const files = {}
-  let list = paths
-  if (!list) {
-    const ls = spawnSync('git', ['ls-tree', '-r', '--name-only', ref], {
-      cwd,
-      encoding: 'utf8',
-      env,
-    })
-    if (ls.status !== 0) {
-      throw new Error(
-        `git ls-tree failed for ${ref}: ${ls.stderr || ls.stdout}`,
-      )
-    }
-    list = ls.stdout
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean)
+  /** @type {{ path: string, oid: string }[]} */
+  const blobs = []
+  for (const path of paths ?? Object.keys(entries)) {
+    const entry = entries[path]
+    if (entry === undefined) continue
+    const [, type, oid] = entry.split(' ')
+    if (type === 'blob') blobs.push({ path, oid })
+    else files[path] = entry
   }
-  // One `git cat-file --batch` per chunk: a `git show` per file took 95 s on a
-  // 5,900-file host, in every pre-push and CI run.
-  for (let i = 0; i < list.length; i += 1000) {
-    const chunk = list.slice(i, i + 1000)
+  for (let i = 0; i < blobs.length; i += 1000) {
+    const chunk = blobs.slice(i, i + 1000)
     const cat = spawnSync('git', ['cat-file', '--batch'], {
       cwd,
-      env,
-      input: chunk.map((p) => `${ref}:${p}\n`).join(''),
+      env: stripGitKeys({ ...process.env }),
+      input: chunk.map((b) => `${b.oid}\n`).join(''),
       maxBuffer: 1024 * 1024 * 1024,
     })
     if (cat.status !== 0) {
@@ -1625,20 +1659,17 @@ export function readTreeFromGitRef(cwd, ref, paths) {
       )
     }
     let at = 0
-    for (const p of chunk) {
+    for (const { path, oid } of chunk) {
       const eol = cat.stdout.indexOf(10, at)
-      if (eol < 0) throw new Error(`git cat-file: no answer for ${ref}:${p}`)
-      const [, type, size] =
-        / (blob|tree|commit|tag) (\d+)$/.exec(
-          cat.stdout.toString('utf8', at, eol),
-        ) ?? []
-      at = eol + 1
-      if (!type) continue // missing
-      const end = at + Number(size)
-      if (type === 'blob') {
-        files[p.replaceAll('\\', '/')] = cat.stdout.toString('utf8', at, end)
+      const head = eol < 0 ? '' : cat.stdout.toString('utf8', at, eol)
+      const size = head.startsWith(`${oid} blob `)
+        ? Number(head.slice(oid.length + 6))
+        : NaN
+      if (!Number.isInteger(size)) {
+        throw new Error(`git cat-file: cannot read ${ref}:${path}: ${head}`)
       }
-      at = end + 1
+      files[path] = cat.stdout.toString('utf8', eol + 1, eol + 1 + size)
+      at = eol + 1 + size + 1
     }
   }
   return files
@@ -1761,12 +1792,18 @@ export function runGateRatchetCli(argv = process.argv.slice(2), opts = {}) {
   const cwd = args.cwd || opts.cwd || process.cwd()
   let baseFiles
   let headFiles
+  /** @type {Record<string, string> | undefined} */
+  let baseEntries
+  /** @type {Record<string, string> | undefined} */
+  let headEntries
   if (args['base-dir'] && args['head-dir']) {
     baseFiles = readTreeFromDir(path.resolve(cwd, args['base-dir']))
     headFiles = readTreeFromDir(path.resolve(cwd, args['head-dir']))
   } else if (args['base-ref'] && args['head-ref']) {
-    baseFiles = readTreeFromGitRef(cwd, args['base-ref'])
-    headFiles = readTreeFromGitRef(cwd, args['head-ref'])
+    baseEntries = listTree(cwd, args['base-ref'])
+    headEntries = listTree(cwd, args['head-ref'])
+    baseFiles = readTreeFromGitRef(cwd, args['base-ref'], undefined, baseEntries)
+    headFiles = readTreeFromGitRef(cwd, args['head-ref'], undefined, headEntries)
   } else {
     console.error(
       'Usage: check-gate-ratchet.mjs --base-ref <sha> --head-ref <sha> | --base-dir <dir> --head-dir <dir>',
@@ -1805,6 +1842,7 @@ export function runGateRatchetCli(argv = process.argv.slice(2), opts = {}) {
   const result = compareGateTrees(baseFiles, headFiles, {
     prBody,
     branch,
+    ...(baseEntries && headEntries ? { baseEntries, headEntries } : {}),
     ...(journaled
       ? {
           repo: resolveRepoSlug({ cwd }),

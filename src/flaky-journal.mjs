@@ -78,7 +78,7 @@ function sortKeys(v) {
   if (Array.isArray(v)) return v.map(sortKeys)
   if (!isRecord(v)) return v
   /** @type {Record<string, unknown>} */
-  const out = {}
+  const out = Object.create(null) // keeps a `__proto__` key
   for (const k of Object.keys(v).sort()) out[k] = sortKeys(v[k])
   return out
 }
@@ -105,15 +105,19 @@ function mirrorsFlakySpecs(headFiles) {
  * Files other than gates.json, its flakySpecs mirror and notes that differ between the trees.
  * @param {Record<string, string | undefined>} baseFiles
  * @param {Record<string, string | undefined>} headFiles
+ * @param {{ baseEntries?: Record<string, string>, headEntries?: Record<string, string> }} [trees]
+ *   `listTree` of both sides: also shows a changed mode and bytes that decode alike
  * @returns {string[]}
  */
-export function filesBesideQuarantine(baseFiles, headFiles) {
-  return [...new Set([...Object.keys(baseFiles), ...Object.keys(headFiles)])]
+export function filesBesideQuarantine(baseFiles, headFiles, trees = {}) {
+  const base = trees.baseEntries ?? baseFiles
+  const head = trees.headEntries ?? headFiles
+  return [...new Set([...Object.keys(base), ...Object.keys(head)])]
     .filter(
       (p) =>
         p !== 'quality/gates.json' &&
         !NOTE_RE.test(p) &&
-        baseFiles[p] !== headFiles[p] &&
+        base[p] !== head[p] &&
         !(p === MIRROR && mirrorsFlakySpecs(headFiles)),
     )
     .sort()
