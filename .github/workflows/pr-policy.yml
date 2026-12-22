@@ -15,8 +15,11 @@ on:
         required: false
         default: '10.28.0'
 
+# `actions: read`: job logs of the run a `Flaky-journal:` line names. The caller
+# must grant it too, or GitHub refuses to start this workflow.
 permissions:
   contents: read
+  actions: read
 
 jobs:
   pr-policy:
@@ -49,7 +52,7 @@ jobs:
           PR_POLICY_BODY: ${{ github.event.pull_request.body }}
           PR_POLICY_BRANCH: ${{ github.head_ref }}
           PR_POLICY_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          # Read-only: `gh run view` checks Flaky-journal run URLs (failed on main).
+          # Read-only: `gh api` checks that the run failed on main with that spec.
           GH_TOKEN: ${{ github.token }}
         run: |
           MB=$(git merge-base "$PR_POLICY_BASE_SHA" refs/gate-ratchet/head)

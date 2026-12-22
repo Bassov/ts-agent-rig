@@ -124,9 +124,14 @@ evidence → archive → `roadmap done` (not with a task file) → commit → `c
 - **Flaky journal:** a PR may add specs to `quality/gates.json`
   `e2e.flakySpecs` when the body has one line per added spec,
   `Flaky-journal: <spec> https://github.com/<owner>/<repo>/actions/runs/<id>`,
-  and `gates.json` changes nothing else. The run must be from the same repo, on
-  `main` (not a PR run), and failed or re-run. CI refuses a run it cannot read;
-  a local run without `gh` accepts the URL form and leaves the proof to CI.
+  and the PR changes nothing else (`.md` files under `docs/` and `openspec/`
+  aside). The run must be the repo's own `main` run (push, schedule or
+  dispatch) of the last 7 days, and the log of one of its failed jobs, in any
+  attempt, must list that spec as failed. CI refuses a run or log it cannot
+  read; a local run without `gh` accepts the URL form and leaves the proof to CI.
+- **Caller permissions:** a workflow that calls the reusable `pr-policy.yml`
+  must grant `actions: read` next to `contents: read` (since v0.2.26); without
+  it GitHub does not start the workflow and the required check never reports.
 
 ## Programmatic
 

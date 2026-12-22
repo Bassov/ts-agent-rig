@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { compareGateTrees } from '../../src/check-gate-ratchet.mjs'
 import {
   ghRunVerifier,
+  logShowsSpecFailure,
   onlyFlakySpecsChanged,
   parseFlakyJournalLines,
   resolveRepoSlug,
@@ -25,13 +26,14 @@ function ratchet(
   prBody: string,
   opts: {
     base?: string
-    verifyRun?: (repo: string, id: string) => Verdict
+    verifyRun?: (repo: string, id: string, spec: string) => Verdict
     requireVerified?: boolean
+    other?: Record<string, string>
   } = {},
 ): { ok: boolean; violations: Violation[] } {
   return compareGateTrees(
     { 'quality/gates.json': opts.base ?? gates([]) },
-    { 'quality/gates.json': head },
+    { 'quality/gates.json': head, ...opts.other },
     {
       prBody,
       repo: REPO,
@@ -107,6 +109,27 @@ describe('Flaky-journal waiver for e2e.flakySpecs', () => {
     expect(inCi.violations.some((v) => /cannot verify/.test(v.message))).toBe(true)
   })
 
+  it('a PR that changes anything but notes next to the list gets no waiver', () => {
+    const body = `Flaky-journal: ${SPEC} ${RUN}`
+    expect(ratchet(gates([SPEC]), body, { other: { 'docs/roadmap/P1/q.md': 'x' } }).ok).toBe(true)
+    const r = ratchet(gates([SPEC]), body, { other: { 'src/a.ts': 'x' } })
+    expect(r.ok).toBe(false)
+    expect(r.violations.some((v) => /also changes src\/a\.ts/.test(v.message))).toBe(true)
+  })
+
+  it('refuses a glob and hands the spec to the verifier', () => {
+    const glob = 'e2e/**/*.spec.ts'
+    expect(ratchet(gates([glob]), `Flaky-journal: ${glob} ${RUN}`).ok).toBe(false)
+    const seen: string[] = []
+    ratchet(gates([SPEC]), `Flaky-journal: ${SPEC} ${RUN}`, {
+      verifyRun: (repo, id, spec) => {
+        seen.push(repo, id, spec)
+        return { ok: true, reason: '' }
+      },
+    })
+    expect(seen).toEqual([REPO.toLowerCase(), '123', SPEC])
+  })
+
   it('Owner approval still waives the other weakening', () => {
     const r = ratchet(gates([SPEC], 2), 'Owner-approved scope change: yes')
     expect(r.ok).toBe(true)
@@ -131,23 +154,67 @@ describe('flaky-journal helpers', () => {
     expect(onlyFlakySpecsChanged(null, {})).toBe(false)
   })
 
-  it('ghRunVerifier maps gh output to verdicts', () => {
-    const fake = (status: number | null, stdout = '', stderr = '') =>
-      ghRunVerifier({ run: () => ({ status, stdout, stderr }) })('o/r', '1')
-    expect(fake(0, '{"headBranch":"main","conclusion":"failure","attempt":1}')).toEqual({
-      ok: true,
-      reason: 'failed on main',
+  const LOG = [
+    `2026-12-19T09:29:40.7355490Z   1) [chromium] › ${SPEC}:299:3 › with motion › grows `,
+    '2026-12-19T09:29:40.7355490Z   1 failed',
+  ].join('\n')
+
+  it('logShowsSpecFailure reads the failure list, not a mention', () => {
+    expect(logShowsSpecFailure(LOG, SPEC)).toBe(true)
+    expect(logShowsSpecFailure(LOG.replace('1) ', '\u001b[31m1) '), SPEC)).toBe(true)
+    expect(logShowsSpecFailure(LOG, 'e2e/b.spec.ts')).toBe(false)
+    expect(logShowsSpecFailure(`Z e2e/b.spec.ts\n  1) [chromium] › ${SPEC}:1:1 › e2e/b.spec.ts:1:1 › x`, 'e2e/b.spec.ts')).toBe(false)
+    expect(logShowsSpecFailure(LOG, 'e2e/a_spec.ts')).toBe(false)
+  })
+
+  describe('ghRunVerifier', () => {
+    interface Reply { status: number | null; stdout?: string; stderr?: string }
+    const NOW = Date.parse('2026-12-20T00:00:00Z')
+    const good = { head_branch: 'main', event: 'push', run_attempt: 1, created_at: '2026-12-19T09:00:00Z' }
+    const verify = (
+      runData: object | Reply,
+      { jobs = { 1: '7\n' } as Record<number, string>, log = { status: 0, stdout: LOG } as Reply, spec = SPEC } = {},
+    ) => {
+      const run = (_gh: string, args: string[]): Reply => {
+        const key = args.join(' ')
+        if (key.includes('/logs')) {
+          if (log.status === 0 && !key.includes('--allow-escape-sequences'))
+            return { status: 1, stderr: 'pass --allow-escape-sequences to output it anyway' }
+          return log
+        }
+        const m = /attempts\/(\d+)\/jobs/.exec(key)
+        if (m) return { status: 0, stdout: jobs[Number(m[1])] ?? '' }
+        return 'status' in runData ? (runData as Reply) : { status: 0, stdout: JSON.stringify(runData) }
+      }
+      return ghRunVerifier({ run, now: () => NOW } as never)('o/r', '1', spec)
+    }
+
+    it('accepts a run on main whose failed job lists the spec, in any attempt', () => {
+      expect(verify(good)).toEqual({ ok: true, reason: 'failed on main' })
+      expect(verify({ ...good, run_attempt: 2 }, { jobs: { 1: '7', 2: '' } })?.ok).toBe(true)
     })
-    expect(fake(0, '{"headBranch":"main","conclusion":"success","attempt":2}')?.ok).toBe(true)
-    expect(fake(0, '{"headBranch":"main","conclusion":"success","attempt":1}')?.ok).toBe(false)
-    expect(fake(0, '{"headBranch":"fix/x","conclusion":"failure","attempt":1}')?.ok).toBe(false)
-    expect(
-      fake(0, '{"headBranch":"main","conclusion":"failure","attempt":1,"event":"pull_request"}')?.ok,
-    ).toBe(false)
-    expect(fake(1, '', 'HTTP 404: Not Found')).toEqual({ ok: false, reason: 'run not found' })
-    expect(fake(1, '', 'HTTP 403')).toBeNull()
-    expect(fake(null)).toBeNull()
-    expect(fake(0, 'not json')).toBeNull()
+
+    it.each([
+      ['another spec failed there', good, { spec: 'e2e/b.spec.ts' }, /no failed job/],
+      ['a green re-run without a failure', { ...good, run_attempt: 2 }, { jobs: {} }, /no failed job/],
+      ['a branch run', { ...good, head_branch: 'fix/x' }, {}, /not main/],
+      ['a PR run from a branch named main', { ...good, event: 'pull_request' }, {}, /pull_request run/],
+      ['a Dependabot run', { ...good, event: 'dynamic' }, {}, /dynamic run/],
+      ['an old run', { ...good, created_at: '2026-12-01T00:00:00Z' }, {}, /older than 7 days/],
+      ['no date', { ...good, created_at: undefined }, {}, /older than/],
+      ['a missing run', { status: 1, stderr: 'HTTP 404: Not Found' }, {}, /run not found/],
+    ])('rejects %s', (_name, data, opts, reason) => {
+      const v = verify(data, opts)
+      expect(v?.ok).toBe(false)
+      expect(v?.reason).toMatch(reason)
+    })
+
+    it('says "cannot verify" when the run or its log cannot be read', () => {
+      expect(verify({ status: 1, stderr: 'HTTP 403' })).toBeNull()
+      expect(verify({ status: null })).toBeNull()
+      expect(verify({ status: 0, stdout: 'not json' })).toBeNull()
+      expect(verify(good, { log: { status: 1, stderr: 'HTTP 403: Must have admin rights' } })).toBeNull()
+    })
   })
 
   it('resolveRepoSlug prefers GITHUB_REPOSITORY, else parses origin', () => {

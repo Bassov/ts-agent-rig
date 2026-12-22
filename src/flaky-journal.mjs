@@ -6,16 +6,26 @@
  *   Flaky-journal: e2e/foo.spec.ts https://github.com/<owner>/<repo>/actions/runs/<id>
  *
  * The journal itself lives outside the repo (orchestrator), so the failed
- * `main` run URL is the CI-visible proof. The waiver applies only when the
- * gates.json diff is nothing but flakySpecs edits (additions; removals are
- * free anyway) and every run URL points at the same repo. Each spec needs one
- * run that exists on `main` (not a PR run) and failed or was re-run. Where the
- * run cannot be read (no gh, no token, network) CI refuses the waiver and only
- * a local run, which CI repeats, accepts the URL form.
+ * `main` run is the CI-visible proof. The PR author writes the line, so the
+ * line proves nothing by itself: the log of a failed job of that run must list
+ * the spec as failed, the run must be a recent one of this repo's `main`, and
+ * the PR must change nothing but flakySpecs (and notes), so that it cannot
+ * quarantine a spec it breaks itself. Where the run cannot be read (no gh, no
+ * token, no `actions: read`, network) CI refuses the waiver; only a local run,
+ * which CI repeats, accepts the URL form.
  */
 import { spawnSync } from 'node:child_process'
 
 export const FLAKY_JOURNAL_PREFIX = 'Flaky-journal:'
+
+/** A run older than this says nothing about the spec as it is now. */
+export const PROOF_MAX_AGE_DAYS = 7
+/** Events that run main's own code; a PR run may report headBranch main too. */
+const MAIN_EVENTS = Object.freeze(['push', 'schedule', 'workflow_dispatch'])
+/** Literal spec paths only: a glob entry would quarantine the whole suite. */
+const SPEC_RE = /^e2e\/[\w./-]+\.spec\.ts$/
+/** Files a quarantine PR may touch besides quality/gates.json. */
+const NOTE_RE = /^(?:docs|openspec)\/.*\.md$/
 
 const LINE_RE =
   /^Flaky-journal:\s+(\S+)\s+https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/actions\/runs\/(\d+)(?:\/\S*)?\s*$/
@@ -72,7 +82,24 @@ function sortKeys(v) {
 }
 
 /**
- * @typedef {(repo: string, runId: string) => { ok: boolean, reason: string } | null} RunVerifier
+ * Files other than gates.json and notes that differ between the trees.
+ * @param {Record<string, string | undefined>} baseFiles
+ * @param {Record<string, string | undefined>} headFiles
+ * @returns {string[]}
+ */
+export function filesBesideQuarantine(baseFiles, headFiles) {
+  return [...new Set([...Object.keys(baseFiles), ...Object.keys(headFiles)])]
+    .filter(
+      (p) =>
+        p !== 'quality/gates.json' &&
+        !NOTE_RE.test(p) &&
+        baseFiles[p] !== headFiles[p],
+    )
+    .sort()
+}
+
+/**
+ * @typedef {(repo: string, runId: string, spec: string) => { ok: boolean, reason: string } | null} RunVerifier
  * `null` = cannot verify (no gh / no token / network).
  */
 
@@ -80,7 +107,8 @@ function sortKeys(v) {
  * Decide which flakySpecs additions the journal waives (all or none).
  * @param {unknown} base
  * @param {unknown} head
- * @param {{ prBody?: string, repo?: string, verifyRun?: RunVerifier, requireVerified?: boolean }} opts
+ * @param {{ prBody?: string, repo?: string, verifyRun?: RunVerifier, requireVerified?: boolean, otherFiles?: string[] }} opts
+ *   `otherFiles`: what else the PR changes (filesBesideQuarantine)
  *   `requireVerified` (CI): a run that cannot be checked is not a proof
  * @returns {{ allowed: Set<string>, problems: string[] }}
  */
@@ -105,12 +133,25 @@ export function journaledFlakyAdditions(base, head, opts) {
     )
     return { allowed, problems }
   }
+  const others = opts.otherFiles ?? []
+  if (others.length > 0) {
+    problems.push(
+      `${FLAKY_JOURNAL_PREFIX} ignored: a quarantine PR changes only e2e.flakySpecs, this one also changes ${others.slice(0, 3).join(', ')}${others.length > 3 ? ` and ${others.length - 3} more` : ''}`,
+    )
+    return { allowed, problems }
+  }
   const repo = String(opts.repo ?? '').toLowerCase()
   if (!repo) {
     problems.push(`${FLAKY_JOURNAL_PREFIX} ignored: repository unknown`)
     return { allowed, problems }
   }
   for (const spec of added) {
+    if (!SPEC_RE.test(spec)) {
+      problems.push(
+        `${FLAKY_JOURNAL_PREFIX} ${spec} is not a literal e2e/**/*.spec.ts path`,
+      )
+      continue
+    }
     const proofs = (journal.get(spec) ?? []).filter((p) => p.repo === repo)
     if (proofs.length === 0) {
       problems.push(
@@ -120,7 +161,7 @@ export function journaledFlakyAdditions(base, head, opts) {
     }
     const verdicts = proofs.map((p) => ({
       p,
-      v: opts.verifyRun ? opts.verifyRun(repo, p.runId) : null,
+      v: opts.verifyRun ? opts.verifyRun(repo, p.runId, spec) : null,
     }))
     const proven = verdicts.some(({ v }) =>
       v === null ? !opts.requireVerified : v.ok,
@@ -128,7 +169,7 @@ export function journaledFlakyAdditions(base, head, opts) {
     if (!proven) {
       for (const { p, v } of verdicts) {
         problems.push(
-          `${FLAKY_JOURNAL_PREFIX} run ${p.runId} for ${spec}: ${v?.reason ?? 'cannot verify (gh could not read the run; rerun the job)'}`,
+          `${FLAKY_JOURNAL_PREFIX} run ${p.runId} for ${spec}: ${v?.reason ?? 'cannot verify (gh could not read the run or its logs; the job needs actions: read)'}`,
         )
       }
     }
@@ -138,52 +179,110 @@ export function journaledFlakyAdditions(base, head, opts) {
 }
 
 /**
- * Verify a run with the gh CLI (uses GH_TOKEN / GITHUB_TOKEN already in env).
- * Proof = run on `main` that failed, or that needed a re-run (attempt > 1:
- * a flaky failure re-run green keeps only the last conclusion).
- * @param {{ run?: typeof spawnSync }} [deps]
+ * True when a Playwright log lists the spec among its failures:
+ * `  1) [chromium] › e2e/foo.spec.ts:12:3 › title`.
+ * @param {string} log Actions job log (timestamps, ANSI colours)
+ * @param {string} spec
+ */
+export function logShowsSpecFailure(log, spec) {
+  const name = spec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(
+    `^(?:\\S+Z\\s)?\\s*\\d+\\) \\[[^\\]]+\\] › ${name}:\\d+:\\d+ › `,
+  )
+  return String(log)
+    .split('\n')
+    .some((l) =>
+      re.test(l.replace(/^\uFEFF/, '').replace(/\u001b\[[0-9;]*m/g, '')),
+    )
+}
+
+/**
+ * Verify a run with the gh CLI (GH_TOKEN / GITHUB_TOKEN from env; job logs
+ * need `actions: read`). Every attempt is read: a flaky failure re-run green
+ * keeps only the last conclusion.
+ * @param {{ run?: typeof spawnSync, now?: () => number }} [deps]
  * @returns {RunVerifier}
  */
 export function ghRunVerifier(deps = {}) {
   const run = deps.run ?? spawnSync
-  return (repo, runId) => {
-    const r = run(
-      'gh',
-      [
-        'run',
-        'view',
-        runId,
-        '-R',
-        repo,
-        '--json',
-        'headBranch,conclusion,attempt,event',
-      ],
-      { encoding: 'utf8' },
-    )
-    if (r.error || r.status == null) return null
+  const now = deps.now ?? Date.now
+  /** @type {Map<string, { status: number | null, out: string, err: string }>} */
+  const cache = new Map()
+  const api = (/** @type {string[]} */ ...args) => {
+    const key = args.join(' ')
+    const hit = cache.get(key)
+    if (hit) return hit
+    const r = run('gh', ['api', ...args], {
+      encoding: 'utf8',
+      timeout: 60_000,
+      maxBuffer: 64 * 1024 * 1024,
+    })
+    const res = {
+      status: r.error ? null : r.status,
+      out: String(r.stdout ?? ''),
+      err: String(r.stderr ?? ''),
+    }
+    cache.set(key, res)
+    return res
+  }
+  const jobLog = (/** @type {string} */ p) => {
+    const r = api(p)
+    // Newer gh refuses to print colour codes without this flag, older gh has no such flag.
+    return r.status !== 0 && /allow-escape-sequences/.test(r.err)
+      ? api('--allow-escape-sequences', p)
+      : r
+  }
+
+  return (repo, runId, spec) => {
+    const base = `repos/${repo}/actions/runs/${runId}`
+    const r = api(base)
     if (r.status !== 0) {
-      return /not found|HTTP 404/i.test(String(r.stderr ?? ''))
+      return r.status !== null && /not found|HTTP 404/i.test(r.err)
         ? { ok: false, reason: 'run not found' }
         : null
     }
     let data
     try {
-      data = JSON.parse(String(r.stdout))
+      data = JSON.parse(r.out)
     } catch {
       return null
     }
     if (!isRecord(data)) return null
-    if (data.headBranch !== 'main') {
-      return { ok: false, reason: `run is on ${data.headBranch}, not main` }
+    if (data.head_branch !== 'main') {
+      return { ok: false, reason: `run is on ${data.head_branch}, not main` }
     }
-    // A fork PR from its own `main` also reports headBranch main.
-    if (String(data.event ?? '').startsWith('pull_request')) {
-      return { ok: false, reason: `run is a ${data.event} run, not main` }
+    if (!MAIN_EVENTS.includes(String(data.event))) {
+      return { ok: false, reason: `run is a ${data.event} run, not main's own` }
     }
-    if (data.conclusion === 'failure' || Number(data.attempt) > 1) {
-      return { ok: true, reason: 'failed on main' }
+    const ageDays = (now() - Date.parse(String(data.created_at))) / 86_400_000
+    if (!(ageDays <= PROOF_MAX_AGE_DAYS)) {
+      return {
+        ok: false,
+        reason: `run is older than ${PROOF_MAX_AGE_DAYS} days`,
+      }
     }
-    return { ok: false, reason: `run concluded ${data.conclusion}` }
+    let unread = false
+    for (let n = Number(data.run_attempt) || 1; n >= 1; n--) {
+      const jobs = api(
+        '--paginate',
+        `${base}/attempts/${n}/jobs?per_page=100`,
+        '--jq',
+        '.jobs[] | select(.conclusion == "failure") | .id',
+      )
+      if (jobs.status !== 0) {
+        unread = true
+        continue
+      }
+      for (const id of jobs.out.split(/\s+/).filter(Boolean)) {
+        const log = jobLog(`repos/${repo}/actions/jobs/${id}/logs`)
+        if (log.status !== 0) unread = true
+        else if (logShowsSpecFailure(log.out, spec))
+          return { ok: true, reason: 'failed on main' }
+      }
+    }
+    return unread
+      ? null
+      : { ok: false, reason: 'no failed job of the run lists this spec' }
   }
 }
 

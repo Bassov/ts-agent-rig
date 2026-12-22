@@ -21,6 +21,7 @@ import {
 import { stripGitKeys } from './strip-git-env.mjs'
 import {
   FLAKY_JOURNAL_PREFIX,
+  filesBesideQuarantine,
   ghRunVerifier,
   journaledFlakyAdditions,
   resolveRepoSlug,
@@ -1357,6 +1358,7 @@ export function compareGateTrees(baseFiles, headFiles, opts = {}) {
         repo: opts.repo ?? '',
         ...(opts.verifyRun ? { verifyRun: opts.verifyRun } : {}),
         requireVerified: Boolean(opts.requireVerified),
+        otherFiles: filesBesideQuarantine(baseFiles, headFiles),
       })
       for (const m of journal.problems) fail('gates-json-weaker', m)
       compareGatesJson(
