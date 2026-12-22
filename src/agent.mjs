@@ -37,6 +37,7 @@ import { parseManualScenarios } from "./manual-qa-scenarios.mjs";
 import {
   assertTaskReady,
   extractDoneWhen,
+  publicText,
   readTaskFile,
   requireTaskSource,
   TASK_FILE_REL,
@@ -1412,7 +1413,7 @@ export function buildPrefilledBody(
     tasks && fs.existsSync(tasks)
       ? sectionBody(fs.readFileSync(tasks, "utf8"), "Manual test scenarios")
       : parseManualScenarios(task?.body, { bullets: true })
-          .map((s, i) => `${i + 1}. ${s}`)
+          .map((s, i) => `${i + 1}. ${publicText(s)}`)
           .join("\n");
   body = replaceSection(body, "Manual test scenarios", scenarios || "1. N/A");
   return `${body.replace(/\n{3,}/g, "\n\n").trimEnd()}\n`;

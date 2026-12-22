@@ -66,6 +66,9 @@ One or two sentences.
 - Done when is required, as a `## Done when` section or a
   `- **Done when:** …` line. `Burn-in: N` on its own line raises the e2e
   burn-in count.
+- `finish` publishes the title, Done when and the Browser / Perf lines in the PR
+  body. Local absolute paths and well-known token shapes are cut there; that is
+  a safety net, so keep private things out of these fields.
 - Never commit the file: `.cache/` must be in the host's `.gitignore`.
 
 | Command | Task file | No task file, `docs/roadmap.md` exists | Neither |

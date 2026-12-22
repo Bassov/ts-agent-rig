@@ -64,7 +64,7 @@ function unquote(v) {
 export function parseTaskFile(text) {
   const lines = String(text ?? '')
     .replace(/^\uFEFF/, '')
-    .replaceAll('\r\n', '\n')
+    .replace(/\r\n?/g, '\n')
     .split('\n')
   let i = 0
   while (i < lines.length && lines[i].trim() === '') i++
@@ -261,6 +261,32 @@ export function assertTaskReady(task) {
     throw new TaskFileError(`${TASK_FILE_REL}: ${problems.join('; ')}`)
 }
 
+const SECRET_RES = Object.freeze([
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+  /\b(?:gh[pousr]_|github_pat_|glpat-|sk-|xox[a-z]-)[\w-]{16,}/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\b\d{8,10}:[\w-]{35}(?![\w-])/g,
+  /\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]+/g,
+  /(?<=:\/\/)[^\s/@]+:[^\s/@]+(?=@)/g,
+])
+/** Absolute paths of the machine that wrote the task (not URLs or repo paths). */
+const LOCAL_PATH_RE =
+  /(?<![\w.-])(?:\/(?:home|Users|root|tmp|mnt\/[a-z])\/|~\/|[A-Za-z]:(?:\\|\/Users\/))[^\s`'"<>()[\]]+/g
+
+/**
+ * Task text as it may appear in a PR body, which is public in a public repo:
+ * local paths and well-known token shapes are cut, HTML comments are shown as
+ * text (they would hide lines or fake the block's end marker).
+ * @param {string} text
+ */
+export function publicText(text) {
+  let out = String(text ?? '')
+  for (const re of SECRET_RES) out = out.replace(re, '[secret removed]')
+  return out
+    .replace(LOCAL_PATH_RE, '[local path]')
+    .replaceAll('<!--', '&lt;!--')
+}
+
 const SECTION_START = '<!-- agent:task -->'
 const SECTION_END = '<!-- /agent:task -->'
 
@@ -276,11 +302,11 @@ export function renderTaskSection(task) {
     SECTION_START,
     '## Task',
     '',
-    `\`${task.slug}\` (${task.tag}): ${task.title}`,
+    `\`${task.slug}\` (${task.tag}): ${publicText(task.title)}`,
     '',
     '**Done when:**',
     '',
-    ...(task.doneWhen ?? '')
+    ...publicText(task.doneWhen ?? '')
       .split('\n')
       .map((l) => (l.trim() ? `> ${l}` : '>')),
     ...(burnIn ? ['', burnIn[0].trim()] : []),
