@@ -40,6 +40,8 @@ export const OWNER_WAIVABLE_RULE_IDS = Object.freeze([
   'exclude-added',
   'gate-file-gone',
   'temporary-excludes-grew',
+  // Owner decision 2026-12-22: the PR still lists what replaces each spec.
+  'test-file-deleted',
 ])
 
 export const TS_AGENT_RIG_PACKAGE = '@albasov/ts-agent-rig'

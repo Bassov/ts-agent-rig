@@ -52,6 +52,13 @@ evidence → archive → `roadmap done` → commit → `check:integrity` →
 
 ## Gate-ratchet waivers (`ts-rig-gate pr-policy`)
 
+- **Owner approval:** a PR-body line `Owner-approved scope change: <reason>`
+  waives `gates-json-weaker`, `stryker-weaker`, `item-criteria-loosened`,
+  `include-removed`, `exclude-added`, `gate-file-gone`,
+  `temporary-excludes-grew` and `test-file-deleted`. Nothing else is waived:
+  added skips, retries or suppressions still fail. A PR that deletes specs must
+  also list what replaces each of them; the reviewer checks that list, not the
+  ratchet.
 - **Flaky journal:** a PR may add specs to `quality/gates.json`
   `e2e.flakySpecs` when the body has one line per added spec,
   `Flaky-journal: <spec> https://github.com/<owner>/<repo>/actions/runs/<id>`,

@@ -907,6 +907,59 @@ jobs:
     ).toBe(true)
   })
 
+  it('Owner-approved line waives test-file-deleted and no other test rule', () => {
+    const base = {
+      'src/foo.test.ts': `test('a', () => {})\n`,
+      'src/foo.ts': `export const x = 1\n`,
+      'e2e/old.spec.ts': `test('o', async () => {})\n`,
+    }
+    const head = {
+      'src/foo.test.ts': null,
+      'src/foo.ts': `export const x = 1\n`,
+      'e2e/old.spec.ts': null,
+    }
+    const approval = 'Owner-approved scope change: old interface removed'
+    const waived = cliRatchet(head, base, { prBody: approval })
+    expect(waived.result.violations).toEqual([])
+    expect(waived.code).toBe(0)
+
+    // An empty reason or a mid-line mention is no approval.
+    for (const prBody of [
+      'Owner-approved scope change:',
+      'Needs an Owner-approved scope change: maybe',
+    ]) {
+      const r = cliRatchet(head, base, { prBody })
+      expect(r.code).toBe(1)
+      expect(
+        r.result.violations.filter((v) => v.ruleId === 'test-file-deleted'),
+      ).toHaveLength(2)
+    }
+
+    // The same line does not cover weakening in the tests that stay.
+    const mixed = cliRatchet(
+      { ...head, 'src/y.test.ts': `test.skip('a', () => {})\n` },
+      { ...base, 'src/y.test.ts': `test('a', () => {})\n` },
+      { prBody: approval },
+    )
+    expect(mixed.code).toBe(1)
+    expect(mixed.result.violations.map((v) => v.ruleId)).toEqual([
+      'test-skip-added',
+    ])
+  })
+
+  it('pins the full waivable list', () => {
+    expect([...OWNER_WAIVABLE_RULE_IDS].sort()).toEqual([
+      'exclude-added',
+      'gate-file-gone',
+      'gates-json-weaker',
+      'include-removed',
+      'item-criteria-loosened',
+      'stryker-weaker',
+      'temporary-excludes-grew',
+      'test-file-deleted',
+    ])
+  })
+
   it('FIXTURE deleted-test-file-with-companion passes for that alone', () => {
     expect(FIXTURE_IDS).toContain('deleted-test-file-with-companion')
     const { code, result } = cliRatchet(
