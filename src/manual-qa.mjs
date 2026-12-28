@@ -7,6 +7,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { readTaskFile } from './task-file.mjs'
+import { entryUrl, reachStart } from './manual-qa-entry.mjs'
 import {
   MANUAL_QA_CPU_THROTTLE,
   parseManualScenarios,
@@ -128,30 +129,11 @@ export async function runManualQa(opts = {}) {
       const scenario = scenarios[i]
       const isPerf = /^perf:/i.test(scenario)
       try {
-        await page.goto(`${baseURL}/?perf=1`, { waitUntil: 'domcontentloaded' })
-        await page.waitForTimeout(300)
-        if (
-          await page
-            .getByTestId('home-screen')
-            .isVisible()
-            .catch(() => false)
-        ) {
-          const start = page.getByTestId('start-session')
-          if (await start.isVisible().catch(() => false)) {
-            await start.click()
-            await page
-              .getByTestId('editor-shell')
-              .waitFor({ state: 'visible', timeout: 15000 })
-          }
-        }
-        if (
-          !(await page
-            .getByTestId('editor-shell')
-            .isVisible()
-            .catch(() => false))
-        ) {
+        await page.goto(entryUrl(baseURL), { waitUntil: 'domcontentloaded' })
+        const entry = await reachStart(page)
+        if ('problem' in entry) {
           problems.push(
-            `${i + 1}. ${scenario}: expected editor-shell visible / observed missing`,
+            `${i + 1}. ${scenario}: expected Start (Polka root) or editor-shell / observed ${entry.problem}`,
           )
           continue
         }
@@ -182,13 +164,21 @@ export async function runManualQa(opts = {}) {
           .first()
           .isVisible()
           .catch(() => false)
-        if (!brand && /photobooks|brand|shell/i.test(scenario)) {
+        if (
+          !brand &&
+          entry.tree === 'old' &&
+          /photobooks|brand|shell/i.test(scenario)
+        ) {
           problems.push(
             `${i + 1}. ${scenario}: expected Photobooks brand / observed missing`,
           )
           continue
         }
-        lines.push(`OK ${scenario}`)
+        lines.push(
+          entry.tree === 'polka'
+            ? `OK ${scenario} (Polka Start: surface ${entry.surface})`
+            : `OK ${scenario}`,
+        )
       } catch (err) {
         problems.push(
           `${i + 1}. ${scenario}: expected pass / observed ${err instanceof Error ? err.message : String(err)}`,
