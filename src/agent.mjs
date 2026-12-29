@@ -32,6 +32,10 @@ import {
 import { checkTasksEvidence } from "./quality-self-check.mjs";
 import { runCiWait } from "./ci-wait.mjs";
 import { findRoadmapItemPath } from "./e2e-burn-in-count.mjs";
+import {
+  E2E_REPEAT_STATE_FILE,
+  finishE2eRepeatGate,
+} from "./finish-e2e-repeat.mjs";
 import { parseItemFile } from "./roadmap.mjs";
 import { parseManualScenarios } from "./manual-qa-scenarios.mjs";
 import {
@@ -205,7 +209,7 @@ export function parseArgs(argv) {
 
 const HELP = `usage: pnpm agent <cmd> [--root <repo>] [--json] [--quiet]
   preflight [--slug S] [--skip a,b] [--verbose]   env + task (+ branch from origin/main); compact run card (--verbose: full rules/skips/goal)
-  finish --title T [--body-file F] thin push+PR (≤2/branch; no main merge; warn if stamp stale; src/ diff runs stryker:diff, 2-run cap then PR-body warning)
+  finish --title T [--body-file F] thin push+PR (≤2/branch; no main merge; warn if stamp stale; src/ diff runs stryker:diff, 2-run cap then PR-body warning; added/changed e2e specs run E2E_PREPUSH_REPEATS=16 times on the built app first, one failure stops the push)
   stamp-green   write .cache/agent-green-tree (stage 11 after integrity+self-check)
   finalize [slug] [--change S]   stages 10–11: delta-sync check → own tick evidence → archive → roadmap done (item file only; skipped with a task file) → integrity → self-check → stamp-green; a rerun on the same HEAD skips passed stages; a failure prints one FAIL line with the rerun command
   ci-brief [--pr N] [--watch]   thin CI failure brief (annotations; stage 13)
@@ -2600,6 +2604,28 @@ export function cmdFinish(o, deps) {
     };
   }
 
+  // Repeats of the added/changed e2e specs on the built app, before the push.
+  const e2eRepeat = (deps.finishE2eRepeatGate ?? finishE2eRepeatGate)({
+    root,
+    env,
+    statePath: gitPath(root, E2E_REPEAT_STATE_FILE, exec),
+    run: (file, args, opts = {}) =>
+      sh(exec, cwd, env, quiet, file, args, {
+        maxBuffer: 64 * 1024 * 1024,
+        ...opts,
+      }),
+  });
+  if (e2eRepeat.status === "block") {
+    return {
+      ok: false,
+      stage: "e2e-repeat",
+      branch,
+      ahead,
+      e2eRepeat: { repeats: e2eRepeat.repeats, specs: e2eRepeat.specs },
+      summary: `e2e repeat failed before the push (${e2eRepeat.repeats}x ${e2eRepeat.specs.join(" ") || "changed specs"}, functional lane, built app): make the spec deterministic, commit, then re-run finish. Nothing was pushed.\n${e2eRepeat.detail}`,
+    };
+  }
+
   // Thin finish: push + PR only. Stage-11 stamp + AGENT_THIN_FINISH let
   // ts-rig-ci hook-pre-push skip A+C1; finish never re-runs self-check /
   // integrity and never merges origin/main on the happy path.
@@ -2771,6 +2797,11 @@ export function cmdFinish(o, deps) {
     created,
     stampCurrent,
     stryker: stryker.status,
+    e2eRepeat: {
+      status: e2eRepeat.status,
+      repeats: e2eRepeat.repeats,
+      specs: e2eRepeat.specs,
+    },
     metrics: metrics
       ? { wallTimeSec: metrics.wallTimeSec, tokens: metrics.tokens }
       : null,

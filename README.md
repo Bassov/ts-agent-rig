@@ -20,6 +20,8 @@ Host procedural SoT for the agent loop (stages, A/B/C, commit rules, stamp, thin
 
 Lefthook pre-push: `ts-rig-ci hook-pre-push` runs `pnpm check:integrity && pnpm check:fast`, except when `AGENT_THIN_FINISH=1` (set by `agent finish` on `git push`) **and** the stage-11 green-tree stamp is current — then it skips both. Hand-push never sets that env, so it always pays A+C1. Never use `--no-verify`.
 
+Before that push, `agent finish` repeats the e2e specs the branch adds or changes (`git diff --diff-filter=ACMR origin/main...HEAD`, `e2e/**/*.spec.ts`, `e2e.flakySpecs` left out) `E2E_PREPUSH_REPEATS` times (default 16; `0` turns it off) on the built app: `playwright test --project=chromium --workers=1 --repeat-each=N --max-failures=1` with `E2E_LANE=functional`, so frame-budget gates never run there. One failed repeat stops the finish with stage `e2e-repeat`; nothing is pushed and no push attempt is spent. A pass is cached per tree, count and spec list (`.git/agent-finish-e2e-repeat.json`). The default is measured: 16 repeats miss a 1-in-4 flake with 1 % chance at about 5 min for a median spec; the flakes main saw in four weeks (about 1 in 160 runs) are out of reach of any count that costs minutes.
+
 ### `agent ci-wait`
 
 Polls the PR for the current branch (`gh`) until checks settle (default timeout 45m; `--timeout <minutes>`, `--pr N`). Ignores `codecov/patch` and skipped checks. Prints `OK` (exit 0) when the rest pass; otherwise prints failed job names plus a truncated failed-log tail (~80 lines each) and exits non-zero.
@@ -131,7 +133,10 @@ evidence → archive → `roadmap done` (not with a task file) → commit → `c
   that `gate-values` asks for, and `.md` files under `docs/` and `openspec/`
   aside). A local run reads the line from the commit message, CI from the PR body. The run must be the repo's own `main` run (push, schedule or
   dispatch) of the last 7 days, and the log of one of its failed jobs, in any
-  attempt, must list that spec as failed. CI refuses a run or log it cannot
+  attempt, must list that spec as failed outside a `frame-budget gates`
+  describe, and the same commit must also have gone green (a re-run of that
+  run, or another run of the same workflow on that sha): one red run is a
+  failure, not a proven flake. CI refuses a run or log it cannot
   read; a local run without `gh` accepts the URL form and leaves the proof to CI.
 - **Caller permissions:** a workflow that calls the reusable `pr-policy.yml`
   must grant `actions: read` next to `contents: read` (since v0.2.26); without

@@ -24,6 +24,17 @@ export const PROOF_MAX_AGE_DAYS = 7
 const MAIN_EVENTS = Object.freeze(['push', 'schedule', 'workflow_dispatch'])
 /** Literal spec paths only: a glob entry would quarantine the whole suite. */
 const SPEC_RE = /^e2e\/[\w./-]+\.spec\.ts$/
+/** Describe title of the LoAF/frame-budget gates (host playwright.config lanes). */
+const FRAME_BUDGET_RE = /frame-budget gates/
+
+/**
+ * @param {RegExp} re failure-line pattern whose group 1 is the test title path
+ * @param {string} line
+ */
+function testNotFrameBudget(re, line) {
+  const m = re.exec(line)
+  return m !== null && !FRAME_BUDGET_RE.test(m[1] ?? '')
+}
 /** Files a quarantine PR may touch besides quality/gates.json. */
 const NOTE_RE = /^(?:docs|openspec)\/.*\.md$/
 /** gate-values wants this file equal to `e2e.flakySpecs`, so a quarantine PR has to change both. */
@@ -212,12 +223,13 @@ export function journaledFlakyAdditions(base, head, opts) {
 export function logShowsSpecFailure(log, spec) {
   const name = spec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const re = new RegExp(
-    `^(?:\\S+Z\\s)?\\s*\\d+\\) \\[[^\\]]+\\] › ${name}:\\d+:\\d+ › `,
+    `^(?:\\S+Z\\s)?\\s*\\d+\\) \\[[^\\]]+\\] › ${name}:\\d+:\\d+ › (.*)$`,
   )
   return String(log)
     .split('\n')
     .some((l) =>
-      re.test(l.replace(/^\uFEFF/, '').replace(/\u001b\[[0-9;]*m/g, '')),
+      // A frame-budget gate measures the machine, not the spec: never a flake.
+      testNotFrameBudget(re, l.replace(/^\uFEFF/, '').replace(/\u001b\[[0-9;]*m/g, '')),
     )
 }
 
@@ -287,7 +299,8 @@ export function ghRunVerifier(deps = {}) {
       }
     }
     let unread = false
-    for (let n = Number(data.run_attempt) || 1; n >= 1; n--) {
+    let failed = false
+    for (let n = Number(data.run_attempt) || 1; n >= 1 && !failed; n--) {
       const jobs = api(
         '--paginate',
         `${base}/attempts/${n}/jobs?per_page=100`,
@@ -301,13 +314,35 @@ export function ghRunVerifier(deps = {}) {
       for (const id of jobs.out.split(/\s+/).filter(Boolean)) {
         const log = jobLog(`repos/${repo}/actions/jobs/${id}/logs`)
         if (log.status !== 0) unread = true
-        else if (logShowsSpecFailure(log.out, spec))
-          return { ok: true, reason: 'failed on main' }
+        else if (logShowsSpecFailure(log.out, spec)) {
+          failed = true
+          break
+        }
       }
     }
-    return unread
-      ? null
-      : { ok: false, reason: 'no failed job of the run lists this spec' }
+    if (!failed) {
+      return unread
+        ? null
+        : { ok: false, reason: 'no failed job of the run lists this spec' }
+    }
+    // Proven flaky only when the same commit gave both results: a re-run of
+    // this run went green, or another run of the same workflow on that sha did.
+    const sha = String(data.head_sha ?? '')
+    if (data.conclusion === 'success')
+      return { ok: true, reason: `failed and passed on ${sha.slice(0, 8)}` }
+    if (!/^[0-9a-f]{7,40}$/.test(sha) || !data.workflow_id) return null
+    const green = api(
+      `repos/${repo}/actions/workflows/${String(data.workflow_id)}/runs?head_sha=${sha}&status=success&per_page=100`,
+      '--jq',
+      '.workflow_runs[] | select(.head_branch == "main") | .id',
+    )
+    if (green.status !== 0) return null
+    if (green.out.split(/\s+/).some((id) => id && id !== String(runId)))
+      return { ok: true, reason: `failed and passed on ${sha.slice(0, 8)}` }
+    return {
+      ok: false,
+      reason: `no green run of the same commit ${sha.slice(0, 8)}: one red run is a failure, not a proven flake`,
+    }
   }
 }
 
