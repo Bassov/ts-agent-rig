@@ -36,6 +36,14 @@ import {
   E2E_REPEAT_STATE_FILE,
   finishE2eRepeatGate,
 } from "./finish-e2e-repeat.mjs";
+import { runTestAudit } from "./test-audit.mjs";
+import {
+  OLD_CODE_STATE_FILE,
+  finishOldCodeGate,
+  itemKind,
+  renderOldCodeSection,
+  withOldCodeSection,
+} from "./finish-old-code.mjs";
 import { parseItemFile } from "./roadmap.mjs";
 import { parseManualScenarios } from "./manual-qa-scenarios.mjs";
 import {
@@ -46,6 +54,7 @@ import {
   requireTaskSource,
   TASK_FILE_REL,
   TaskFileError,
+  taskForBranch,
   taskOwnsBranch,
   withTaskSection,
 } from "./task-file.mjs";
@@ -94,6 +103,8 @@ const VALUE = new Set([
   "skip",
   "slug",
   "base",
+  "head",
+  "kind",
   "out",
   "base-url",
   "pr",
@@ -209,7 +220,9 @@ export function parseArgs(argv) {
 
 const HELP = `usage: pnpm agent <cmd> [--root <repo>] [--json] [--quiet]
   preflight [--slug S] [--skip a,b] [--verbose]   env + task (+ branch from origin/main); compact run card (--verbose: full rules/skips/goal)
-  finish --title T [--body-file F] thin push+PR (≤2/branch; no main merge; warn if stamp stale; src/ diff runs stryker:diff, 2-run cap then PR-body warning; added/changed e2e specs run E2E_PREPUSH_REPEATS=16 times on the built app first, one failure stops the push)
+  finish --title T [--body-file F] thin push+PR (≤2/branch; no main merge; warn if stamp stale; src/ diff runs stryker:diff, 2-run cap then PR-body warning; added/changed e2e specs run E2E_PREPUSH_REPEATS=16 times on the built app first, one failure stops the push; then the added/changed tests run on the merge base's product code, a fix's test that passes there stops the push, the table goes into the PR body)
+  old-code [--base R] [--head R] [--kind fix|other]   that old-code check on any two revisions (a merged fix: --base X^ --head X); exit 1 when it would stop a finish
+  test-audit [--out F]   tests that repeat another or only check a constant (a finding; nothing is deleted)
   stamp-green   write .cache/agent-green-tree (stage 11 after integrity+self-check)
   finalize [slug] [--change S]   stages 10–11: delta-sync check → own tick evidence → archive → roadmap done (item file only; skipped with a task file) → integrity → self-check → stamp-green; a rerun on the same HEAD skips passed stages; a failure prints one FAIL line with the rerun command
   ci-brief [--pr N] [--watch]   thin CI failure brief (annotations; stage 13)
@@ -1144,6 +1157,7 @@ const PUSH_FAIL_FILE = "agent-finish-push-failures.json";
 const RUN_STARTED_FILE = "agent-run-started.json";
 const PR_BODY_METRICS_FILE = "agent-pr-body-with-metrics.md";
 const PR_BODY_PREFILL_FILE = "agent-pr-body-prefill.md";
+const PR_BODY_OLD_CODE_FILE = "agent-pr-body-old-code.md";
 
 /** Resolve a path inside the git dir (works when `.git` is a file / linked worktree). */
 export function gitPath(root, relPath, exec = defaultExec) {
@@ -2566,6 +2580,38 @@ export function strykerWarningLine(attempts) {
   return `stryker: deferred to C-session (agent finish: stryker:diff still below the break threshold or NoCoverage > 0 after ${attempts} runs)`;
 }
 
+/**
+ * `agent old-code [--base R] [--head R] [--kind fix|other]`: the finish's
+ * old-code check on any pair of revisions (a merged fix: `--base X^ --head X`).
+ * Without `--kind` the task file (or the branch) decides, as in finish.
+ */
+export function cmdOldCode(o, deps) {
+  const { root, cwd, env, exec, quiet } = deps;
+  let kind = o.kind;
+  if (kind !== undefined && kind !== "fix" && kind !== "other")
+    fail(`--kind must be fix or other, got ${String(kind)}`);
+  if (!kind) {
+    const branch = sh(exec, cwd, env, quiet, "git", [
+      "branch",
+      "--show-current",
+    ]).stdout.trim();
+    kind = itemKind(taskForBranch(root, branch), branch);
+  }
+  return (deps.finishOldCodeGate ?? finishOldCodeGate)({
+    root,
+    env,
+    kind,
+    base: o.base,
+    head: o.head,
+    statePath: gitPath(root, OLD_CODE_STATE_FILE, exec),
+    run: (file, args, opts = {}) =>
+      sh(exec, cwd, env, quiet, file, args, {
+        maxBuffer: 64 * 1024 * 1024,
+        ...opts,
+      }),
+  });
+}
+
 export function cmdFinish(o, deps) {
   const { root, cwd, env, exec, quiet } = deps;
   assertEnv(exec, root, cwd, env, quiet);
@@ -2625,6 +2671,36 @@ export function cmdFinish(o, deps) {
       summary: `e2e repeat failed before the push (${e2eRepeat.repeats}x ${e2eRepeat.specs.join(" ") || "changed specs"}, functional lane, built app): make the spec deterministic, commit, then re-run finish. Nothing was pushed.\n${e2eRepeat.detail}`,
     };
   }
+
+  // The added/changed tests on the merge base's product code: a fix's test must fail there.
+  const oldCode = (deps.finishOldCodeGate ?? finishOldCodeGate)({
+    root,
+    env,
+    kind: itemKind(task, branch),
+    statePath: gitPath(root, OLD_CODE_STATE_FILE, exec),
+    run: (file, args, opts = {}) =>
+      sh(exec, cwd, env, quiet, file, args, {
+        maxBuffer: 64 * 1024 * 1024,
+        ...opts,
+      }),
+  });
+  const oldCodeSummary = {
+    status: oldCode.status,
+    kind: oldCode.kind,
+    seconds: oldCode.seconds,
+    rows: oldCode.rows,
+  };
+  if (oldCode.status === "block") {
+    return {
+      ok: false,
+      stage: "old-code",
+      branch,
+      ahead,
+      oldCode: oldCodeSummary,
+      summary: `a fix's test does not fail on the old code (merge base ${oldCode.base.slice(0, 12) || "?"} product code, this branch's tests): make the test catch the bug, or mark a test that guards existing behaviour with "old-code-guard: <why>", commit, then re-run finish. Nothing was pushed.\n${oldCode.detail}`,
+    };
+  }
+  const oldCodeSection = renderOldCodeSection(oldCode);
 
   // Thin finish: push + PR only. Stage-11 stamp + AGENT_THIN_FINISH let
   // ts-rig-ci hook-pre-push skip A+C1; finish never re-runs self-check /
@@ -2724,6 +2800,13 @@ export function cmdFinish(o, deps) {
       fs.mkdirSync(path.dirname(bodyPath), { recursive: true });
       fs.writeFileSync(bodyPath, buildPrefilledBody(root, branch, exec, task));
     }
+    const withOld = resolveGitRelPath(root, PR_BODY_OLD_CODE_FILE, exec);
+    fs.mkdirSync(path.dirname(withOld), { recursive: true });
+    fs.writeFileSync(
+      withOld,
+      withOldCodeSection(fs.readFileSync(bodyPath, "utf8"), oldCodeSection),
+    );
+    bodyPath = withOld;
     metrics = buildPrBodyWithMetrics(
       bodyPath,
       root,
@@ -2751,7 +2834,7 @@ export function cmdFinish(o, deps) {
   // An existing PR (opened by hand or before the task file) gets the task too.
   let bodyNote = "";
   const addTask = Boolean(task) && !created;
-  if ((stryker.status === "warn" || addTask) && prUrl) {
+  if (prUrl && !created) {
     const ref = prNumber ? String(prNumber) : prUrl;
     const cur = sh(exec, cwd, env, quiet, "gh", [
       "pr",
@@ -2764,6 +2847,9 @@ export function cmdFinish(o, deps) {
     ]);
     const before = cur.stdout.replaceAll("\r\n", "\n").replace(/\s+$/, "");
     let next = addTask ? withTaskSection(before, task) : before;
+    // A table goes in by itself; a "not run" line only refreshes one already there.
+    if (oldCode.rows.length > 0 || /^## Tests on the old code\b/m.test(next))
+      next = withOldCodeSection(next, oldCodeSection).replace(/\s+$/, "");
     if (
       stryker.status === "warn" &&
       !before.includes("stryker: deferred to C-session")
@@ -2802,6 +2888,7 @@ export function cmdFinish(o, deps) {
       repeats: e2eRepeat.repeats,
       specs: e2eRepeat.specs,
     },
+    oldCode: oldCodeSummary,
     metrics: metrics
       ? { wallTimeSec: metrics.wallTimeSec, tokens: metrics.tokens }
       : null,
@@ -3354,6 +3441,16 @@ export function run(argv, deps = {}) {
         r = cmdSize(o, d);
         code = r.ok ? 0 : 1;
         break;
+      case "old-code":
+        r = cmdOldCode(o, d);
+        code = r.status === "block" ? 1 : 0;
+        break;
+      case "test-audit": {
+        const a = runTestAudit({ root });
+        if (o.out) fs.writeFileSync(path.resolve(cwd, o.out), a.markdown);
+        r = { count: a.count, out: o.out ?? null, markdown: a.markdown };
+        break;
+      }
       case "manual-qa":
         r = cmdManualQa(o, d);
         code = r.ok ? 0 : 1;
@@ -3391,6 +3488,12 @@ export function run(argv, deps = {}) {
                       ? fmtStats(r)
                       : cmd === "size"
                         ? fmtSize(r)
+                        : cmd === "old-code"
+                          ? `${renderOldCodeSection(r).trimEnd()}\nstatus: ${r.status}${r.detail ? `\n${r.detail}` : ""}`
+                          : cmd === "test-audit"
+                            ? r.out
+                              ? `findings: ${r.count} (written to ${r.out}; nothing deleted)`
+                              : r.markdown
                         : cmd === "manual-qa"
                           ? fmtManualQa(r)
                           : cmd === "archive"
