@@ -184,16 +184,40 @@ describe('flaky-journal helpers', () => {
     expect(logShowsSpecFailure(LOG, 'e2e/a_spec.ts')).toBe(false)
   })
 
+  it('logShowsSpecFailure never counts a frame-budget gate', () => {
+    const gate = `Z   1) [chromium] › ${SPEC}:40:3 › tray › frame-budget gates › fling stays in budget `
+    expect(logShowsSpecFailure(gate, SPEC)).toBe(false)
+    expect(logShowsSpecFailure(`${gate}\n${LOG}`, SPEC)).toBe(true)
+  })
+
   describe('ghRunVerifier', () => {
     interface Reply { status: number | null; stdout?: string; stderr?: string }
     const NOW = Date.parse('2026-12-20T00:00:00Z')
-    const good = { head_branch: 'main', event: 'push', run_attempt: 1, created_at: '2026-12-19T09:00:00Z' }
+    const SHA = 'abcdef0123456789abcdef0123456789abcdef01'
+    const good = {
+      head_branch: 'main',
+      head_sha: SHA,
+      workflow_id: 42,
+      event: 'push',
+      run_attempt: 1,
+      conclusion: 'failure',
+      created_at: '2026-12-19T09:00:00Z',
+    }
+    const calls: string[] = []
     const verify = (
       runData: object | Reply,
-      { jobs = { 1: '7\n' } as Record<number, string>, log = { status: 0, stdout: LOG } as Reply, spec = SPEC } = {},
+      {
+        jobs = { 1: '7\n' } as Record<number, string>,
+        log = { status: 0, stdout: LOG } as Reply,
+        spec = SPEC,
+        greens = { status: 0, stdout: '1\n2\n' } as Reply,
+      } = {},
     ) => {
+      calls.length = 0
       const run = (_gh: string, args: string[]): Reply => {
         const key = args.join(' ')
+        calls.push(key)
+        if (key.includes('/workflows/')) return greens
         if (key.includes('/logs')) {
           if (log.status === 0 && !key.includes('--allow-escape-sequences'))
             return { status: 1, stderr: 'pass --allow-escape-sequences to output it anyway' }
@@ -206,9 +230,35 @@ describe('flaky-journal helpers', () => {
       return ghRunVerifier({ run, now: () => NOW } as never)('o/r', '1', spec)
     }
 
-    it('accepts a run on main whose failed job lists the spec, in any attempt', () => {
-      expect(verify(good)).toEqual({ ok: true, reason: 'failed on main' })
-      expect(verify({ ...good, run_attempt: 2 }, { jobs: { 1: '7', 2: '' } })?.ok).toBe(true)
+    it('accepts a failure of the spec on main when the same commit also went green', () => {
+      expect(verify(good)).toEqual({ ok: true, reason: 'failed and passed on abcdef01' })
+      expect(calls.at(-1)).toBe(
+        `api repos/o/r/actions/workflows/42/runs?head_sha=${SHA}&status=success&per_page=100 --jq .workflow_runs[] | select(.head_branch == "main") | .id`,
+      )
+      // attempt 1 red, the re-run (attempt 2) green: no other run needed
+      const rerun = verify({ ...good, run_attempt: 2, conclusion: 'success' }, { jobs: { 1: '7', 2: '' }, greens: { status: 1 } })
+      expect(rerun).toEqual({ ok: true, reason: 'failed and passed on abcdef01' })
+      expect(calls.some((k) => k.includes('/workflows/'))).toBe(false)
+    })
+
+    it('rejects a red run whose commit never went green: a failure, not a proven flake', () => {
+      for (const greens of [{ status: 0, stdout: '' }, { status: 0, stdout: '1\n' }]) {
+        const v = verify(good, { greens })
+        expect(v?.ok).toBe(false)
+        expect(v?.reason).toBe('no green run of the same commit abcdef01: one red run is a failure, not a proven flake')
+      }
+    })
+
+    it('rejects a run whose only failure of the spec is a frame-budget gate', () => {
+      const log = { status: 0, stdout: `Z   1) [chromium] › ${SPEC}:9:3 › frame-budget gates › pan ` }
+      expect(verify({ ...good, conclusion: 'success', run_attempt: 2 }, { jobs: { 1: '7', 2: '' }, log })?.reason).toMatch(/no failed job/)
+    })
+
+    it('cannot verify the second result without a sha, a workflow or the run list', () => {
+      expect(verify({ ...good, head_sha: undefined })).toBeNull()
+      expect(verify({ ...good, head_sha: 'main; rm' })).toBeNull()
+      expect(verify({ ...good, workflow_id: undefined })).toBeNull()
+      expect(verify(good, { greens: { status: 1, stderr: 'HTTP 403' } })).toBeNull()
     })
 
     it.each([
