@@ -1,7 +1,9 @@
 name: report-section-pack
 description: >-
-  Pack a CI report-comment section via ts-rig-ci and upload it as an artifact.
-  Requires host deps already installed (pair with setup-node-pnpm).
+  Pack a CI report-comment section with this ref's ci-report-comment.mjs and
+  upload it as an artifact. Needs Node only (pair with setup-node-pnpm); the
+  packer comes from the action's own checkout, so its inputs match its ref
+  whatever ts-agent-rig version the host has installed.
 
 inputs:
   section:
@@ -50,7 +52,7 @@ runs:
         set -euo pipefail
         mkdir -p "$(dirname "${{ inputs.out }}")"
         ARGS=(
-          report-comment pack
+          pack
           --section "${{ inputs.section }}"
           --step-outcome "${{ inputs.step-outcome }}"
           --missing-report "${{ inputs.missing-report }}"
@@ -68,7 +70,7 @@ runs:
         if [ -n "$SECTION_REASON" ]; then
           ARGS+=(--reason "$SECTION_REASON")
         fi
-        pnpm exec ts-rig-ci "${ARGS[@]}"
+        node "$GITHUB_ACTION_PATH/../../../src/ci-report-comment.mjs" "${ARGS[@]}"
 
     - name: Upload section artifact
       uses: actions/upload-artifact@v7
