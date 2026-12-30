@@ -45,6 +45,7 @@ export function classifySection({
   missingReport,
   body = '',
   reason,
+  skippedReason,
 }) {
   if (
     reportPresent &&
@@ -62,7 +63,10 @@ export function classifySection({
     stepOutcome === 'success' &&
     missingReport === 'skipped'
   ) {
-    return { kind: 'skipped', reason: reason ?? SKIPPED_REASON }
+    return {
+      kind: 'skipped',
+      reason: skippedReason || (reason ?? SKIPPED_REASON),
+    }
   }
 
   return { kind: 'job-failed', reason: reason ?? JOB_FAILED_REASON }
@@ -256,7 +260,11 @@ function reportIsPresent(args) {
   )
 }
 
-function pack(args) {
+/**
+ * Write the section JSON for `pack` and return it. `--reason` is the text of a
+ * skipped section (e.g. the host's scope line); a job failure keeps its own.
+ */
+export function packSection(args) {
   const reportPresent = reportIsPresent(args)
   const body =
     reportPresent && args['body-file'] && existsSync(args['body-file'])
@@ -267,9 +275,12 @@ function pack(args) {
     stepOutcome: args['step-outcome'],
     missingReport: args['missing-report'],
     body,
+    skippedReason:
+      typeof args.reason === 'string' ? args.reason.trim() : undefined,
   })
   mkdirSync(dirname(args.out), { recursive: true })
   writeFileSync(args.out, `${JSON.stringify(section)}\n`)
+  return section
 }
 
 function nextLink(header) {
@@ -385,7 +396,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2))
   const command = args._[0]
   if (command === 'pack') {
-    pack(args)
+    packSection(args)
     return
   }
   if (command === 'apply') {

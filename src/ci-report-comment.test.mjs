@@ -1,7 +1,11 @@
-import { describe, expect, it } from 'vitest'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
 import { fc, test } from '@fast-check/vitest'
 import {
   classifySection,
+  packSection,
   decodeState,
   emptyState,
   isLegacyStickyComment,
@@ -47,6 +51,45 @@ describe('classifySection', () => {
     })
   })
 
+  it('shows the caller reason in a skipped section', () => {
+    expect(
+      classifySection({
+        reportPresent: false,
+        stepOutcome: 'success',
+        missingReport: 'skipped',
+        skippedReason: 'stryker-diff: no risky file changed vs origin/main.',
+      }),
+    ).toEqual({
+      kind: 'skipped',
+      reason: 'stryker-diff: no risky file changed vs origin/main.',
+    })
+  })
+
+  it('keeps the default text when the skipped reason is empty', () => {
+    expect(
+      classifySection({
+        reportPresent: false,
+        stepOutcome: 'success',
+        missingReport: 'skipped',
+        skippedReason: '',
+      }).reason,
+    ).toBe('No changed files to mutate.')
+  })
+
+  it('keeps the job-failed text when only a skipped reason is given', () => {
+    expect(
+      classifySection({
+        reportPresent: false,
+        stepOutcome: 'failure',
+        missingReport: 'skipped',
+        skippedReason: 'stryker-diff: no risky file changed.',
+      }),
+    ).toEqual({
+      kind: 'job-failed',
+      reason: 'Job finished before a report was produced.',
+    })
+  })
+
   it.each(['failure', 'skipped'])(
     'fails the job when the step is %s and no report exists',
     (stepOutcome) => {
@@ -72,6 +115,46 @@ describe('classifySection', () => {
       }).kind,
     ).toBe('job-failed')
   })
+})
+
+describe('packSection', () => {
+  const dirs = []
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true })
+  })
+  function packArgs(extra) {
+    const dir = mkdtempSync(join(tmpdir(), 'ci-section-'))
+    dirs.push(dir)
+    return {
+      section: 'mutation',
+      'step-outcome': 'success',
+      'missing-report': 'skipped',
+      report: join(dir, 'missing.json'),
+      out: join(dir, 'out', 'section.json'),
+      ...extra,
+    }
+  }
+
+  it('writes the --reason text into a skipped section', () => {
+    const args = packArgs({
+      reason: '  stryker-diff: no risky file changed vs origin/main.\n',
+    })
+    const expected = {
+      kind: 'skipped',
+      reason: 'stryker-diff: no risky file changed vs origin/main.',
+    }
+    expect(packSection(args)).toEqual(expected)
+    expect(JSON.parse(readFileSync(args.out, 'utf8'))).toEqual(expected)
+  })
+
+  it.each([[undefined], ['   '], [true]])(
+    'falls back to the default skipped text for reason %s',
+    (reason) => {
+      expect(packSection(packArgs({ reason })).reason).toBe(
+        'No changed files to mutate.',
+      )
+    },
+  )
 })
 
 describe('normalizeState', () => {

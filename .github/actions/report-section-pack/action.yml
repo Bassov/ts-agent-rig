@@ -1,7 +1,9 @@
 name: report-section-pack
 description: >-
-  Pack a CI report-comment section via ts-rig-ci and upload it as an artifact.
-  Requires host deps already installed (pair with setup-node-pnpm).
+  Pack a CI report-comment section with this ref's ci-report-comment.mjs and
+  upload it as an artifact. Needs Node only (pair with setup-node-pnpm); the
+  packer comes from the action's own checkout, so its inputs match its ref
+  whatever ts-agent-rig version the host has installed.
 
 inputs:
   section:
@@ -31,17 +33,26 @@ inputs:
     description: Output path for section.json
     required: false
     default: ci-section/section.json
+  reason:
+    description: >-
+      Text of a skipped section (missing-report skipped), e.g. why no file was
+      mutated. Empty keeps the default "No changed files to mutate."
+    required: false
+    default: ''
 
 runs:
   using: composite
   steps:
     - name: Pack report-comment section
       shell: bash
+      env:
+        # Free text from the caller: read from env, never spliced into the script.
+        SECTION_REASON: ${{ inputs.reason }}
       run: |
         set -euo pipefail
         mkdir -p "$(dirname "${{ inputs.out }}")"
         ARGS=(
-          report-comment pack
+          pack
           --section "${{ inputs.section }}"
           --step-outcome "${{ inputs.step-outcome }}"
           --missing-report "${{ inputs.missing-report }}"
@@ -56,7 +67,10 @@ runs:
         if [ -n "$REPORT_DIR" ]; then
           ARGS+=(--report-dir "$REPORT_DIR")
         fi
-        pnpm exec ts-rig-ci "${ARGS[@]}"
+        if [ -n "$SECTION_REASON" ]; then
+          ARGS+=(--reason "$SECTION_REASON")
+        fi
+        node "$GITHUB_ACTION_PATH/../../../src/ci-report-comment.mjs" "${ARGS[@]}"
 
     - name: Upload section artifact
       uses: actions/upload-artifact@v7
