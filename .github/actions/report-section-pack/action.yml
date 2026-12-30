@@ -31,12 +31,21 @@ inputs:
     description: Output path for section.json
     required: false
     default: ci-section/section.json
+  reason:
+    description: >-
+      Text of a skipped section (missing-report skipped), e.g. why no file was
+      mutated. Empty keeps the default "No changed files to mutate."
+    required: false
+    default: ''
 
 runs:
   using: composite
   steps:
     - name: Pack report-comment section
       shell: bash
+      env:
+        # Free text from the caller: read from env, never spliced into the script.
+        SECTION_REASON: ${{ inputs.reason }}
       run: |
         set -euo pipefail
         mkdir -p "$(dirname "${{ inputs.out }}")"
@@ -55,6 +64,9 @@ runs:
         fi
         if [ -n "$REPORT_DIR" ]; then
           ARGS+=(--report-dir "$REPORT_DIR")
+        fi
+        if [ -n "$SECTION_REASON" ]; then
+          ARGS+=(--reason "$SECTION_REASON")
         fi
         pnpm exec ts-rig-ci "${ARGS[@]}"
 

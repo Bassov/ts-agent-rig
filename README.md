@@ -187,6 +187,10 @@ against the *caller* repo, not this one.
     report: coverage/coverage-summary.json
     body-file: /tmp/coverage-pr-comment.md
     artifact-name: ci-section-coverage
+    # Optional, for missing-report: skipped — the text of a skipped section
+    # (default "No changed files to mutate."), e.g. a step output with the
+    # host's scope line.
+    # reason: ${{ steps.scope.outputs.line }}
 
 jobs:
   ci-comment:
